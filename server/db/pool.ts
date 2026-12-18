@@ -4,6 +4,25 @@ export const activeSessionSQL=`SELECT id,csrf_token FROM sessions WHERE id=? AND
   AND last_seen>TIMESTAMPADD(MINUTE,-COALESCE((SELECT auto_lock_minutes FROM app_settings WHERE id=1),5),UTC_TIMESTAMP())`;
 import mysql, { type PoolConnection } from 'mysql2/promise';
 import { serverEnv } from '../config/env';
+import { createPublicKey } from 'node:crypto';
+
+// Optional out-of-band pin for MySQL RSA authentication on a trusted local network.
+// Never request a key from an unauthenticated server.
+function trustedServerKey(encoded: string | undefined) {
+  if (encoded === undefined) return undefined;
+  try {
+    // Some MySQL public_key.pem files include one trailing NUL.
+    const bytes = Buffer.from(encoded, 'base64');
+    if (bytes.toString('base64') !== encoded) throw Error();
+    const pem = bytes.toString('utf8').replace(/\0$/, '').trim();
+    if (!/^-----BEGIN PUBLIC KEY-----[a-zA-Z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(pem)) throw Error();
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== 'rsa' || (key.asymmetricKeyDetails?.modulusLength ?? 0) < 2048) throw Error();
+    return key;
+  } catch {
+    throw Error('Invalid DB_SERVER_PUBLIC_KEY_B64');
+  }
+}
 
 export const pool = mysql.createPool({
   host: serverEnv.dbHost,
@@ -11,6 +30,8 @@ export const pool = mysql.createPool({
   database: serverEnv.dbName,
   user: serverEnv.dbUser,
   password: serverEnv.dbPassword,
+  serverPublicKey: trustedServerKey(process.env.DB_SERVER_PUBLIC_KEY_B64),
+  allowPublicKeyRetrieval: false,
   connectionLimit: 10,
   waitForConnections: true,
   queueLimit: 0,
