@@ -1,3 +1,7 @@
+import {checkPin,makeVerifier,digest} from '../security/verifier';
+import {parseBundle,matches} from '../security/bundle';
+import {activeSessionSQL} from '../db/pool';
+import {pinGate,resetPinGate,clearPinReservations} from '../middleware/security';
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
@@ -12,11 +16,9 @@ import {
 } from '../middleware/security';
 import {
   generateRandomToken,
-  hashPinVerifier,
-  isValidEncryptedField,
   validateBootstrapToken,
-  verifyPinConstantTime,
 } from '../security/crypto';
+import { migration } from './migration';
 import { biometricRouter } from './biometric';
 
 interface OwnerRow extends RowDataPacket {
@@ -32,9 +34,10 @@ interface SessionRow extends RowDataPacket {
 }
 
 export const authRouter = Router();
+authRouter.use('/migration',migration);
 authRouter.use('/biometric', biometricRouter);
 
-const unlockRateLimiter = createRateLimiter(12, 5 * 60 * 1000);
+
 const setupRateLimiter = createRateLimiter(5, 15 * 60 * 1000);
 
 function setSessionCookie(res: Response, sessionId: string): void {
@@ -59,8 +62,7 @@ authRouter.get('/status', async (req, res) => {
     const sessionId = req.cookies?.[SESSION_COOKIE_NAME];
     if (initialized && typeof sessionId === 'string' && sessionId) {
       const [sessions] = await pool.execute<SessionRow[]>(
-        'SELECT id, csrf_token FROM sessions WHERE id = ? AND expires_at > NOW() LIMIT 1',
-        [sessionId]
+        activeSessionSQL,[digest(sessionId)]
       );
       if (sessions[0]) {
         unlocked = true;
@@ -96,23 +98,12 @@ async function handleOwnerBootstrapSetup(
       return;
     }
 
-    const { pin, pinSalt, wrappedMasterKey } = req.body as Record<string, unknown>;
-
-    if (
-      typeof pin !== 'string' ||
-      !/^\d{6}$/.test(pin) ||
-      typeof pinSalt !== 'string' ||
-      !pinSalt.trim() ||
-      pinSalt.length > 255 ||
-      typeof wrappedMasterKey !== 'string' ||
-      !wrappedMasterKey ||
-      wrappedMasterKey.length > 4096 ||
-      !isValidEncryptedField(wrappedMasterKey)
-    ) {
-      res.status(400).json({ error: 'بيانات تهيئة رمز الأمان غير صالحة' });
-      return;
+    const {pin,bundle}=req.body;
+    if(typeof pin!=='string'||!/^\d{6}$/.test(pin)){
+      res.status(400).json({error:'رمز غير صالح'});return;
     }
-
+    const wrappedMasterKey=JSON.stringify(parseBundle(bundle));
+    const {salt:pinSalt,hash:pinVerifier}=await makeVerifier(pin);
     await withTransaction(async (conn) => {
       const [existing] = await conn.execute<OwnerRow[]>(
         'SELECT id FROM owner_security WHERE id = 1 LIMIT 1 FOR UPDATE'
@@ -123,7 +114,6 @@ async function handleOwnerBootstrapSetup(
         throw err;
       }
 
-      const pinVerifier = hashPinVerifier(pin, pinSalt);
       const now = toSqlDateTime();
 
       await conn.execute(
@@ -158,7 +148,7 @@ async function handleOwnerBootstrapSetup(
 authRouter.post('/setup', setupRateLimiter, handleOwnerBootstrapSetup);
 authRouter.post('/bootstrap', setupRateLimiter, handleOwnerBootstrapSetup);
 
-authRouter.post('/unlock', unlockRateLimiter, async (req, res) => {
+authRouter.post('/unlock', pinGate, async (req, res) => {
   const { pin } = req.body as Record<string, unknown>;
   if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) {
     res.status(400).json({ error: 'رمز أمان غير صحيح' });
@@ -175,7 +165,10 @@ authRouter.post('/unlock', unlockRateLimiter, async (req, res) => {
       return;
     }
 
-    const valid = verifyPinConstantTime(pin, owner.pin_salt, owner.pin_verifier);
+    if(!owner.pin_verifier.startsWith('argon2id:')){
+      res.json({migrationRequired:true});return;
+    }
+    const valid = await checkPin(pin, owner.pin_salt, owner.pin_verifier);
     const now = toSqlDateTime();
 
     if (!valid) {
@@ -188,20 +181,26 @@ authRouter.post('/unlock', unlockRateLimiter, async (req, res) => {
       return;
     }
 
+    const bundle=parseBundle(owner.wrapped_master_key);
+    if(!req.body.proof){res.json({box:bundle.box});return}
+    if(!matches(req.body.proof,bundle.proofHash)){res.status(401).json({error:'تعذر التحقق'});return}
     const priorSessionId = req.cookies?.[SESSION_COOKIE_NAME];
     const sessionId = generateRandomToken(32);
     const csrfToken = generateRandomToken(24);
     const expiresAt = toSqlDateTime(new Date(Date.now() + 12 * 60 * 60 * 1000));
 
     await withTransaction(async (conn) => {
-      await conn.execute('DELETE FROM sessions WHERE expires_at <= NOW()');
+      const [fresh]=await conn.execute<OwnerRow[]>('SELECT pin_verifier,wrapped_master_key FROM owner_security WHERE id=1 FOR UPDATE');
+      if(fresh[0]?.pin_verifier!==owner.pin_verifier||fresh[0].wrapped_master_key!==owner.wrapped_master_key)throw Error('Changed');
+      await clearPinReservations(conn,req.ip);
+      await conn.execute('DELETE FROM sessions WHERE expires_at <= UTC_TIMESTAMP()');
       if (typeof priorSessionId === 'string' && priorSessionId) {
-        await conn.execute('DELETE FROM sessions WHERE id = ?', [priorSessionId]);
+        await conn.execute('DELETE FROM sessions WHERE id = ?', [digest(priorSessionId)]);
       }
       await conn.execute(
-        `INSERT INTO sessions (id, csrf_token, expires_at, created_at)
-         VALUES (?, ?, ?, ?)`,
-        [sessionId, csrfToken, expiresAt, now]
+        `INSERT INTO sessions (id, csrf_token, expires_at, created_at,last_seen)
+         VALUES (?, ?, ?, ?,UTC_TIMESTAMP())`,
+        [digest(sessionId), csrfToken, expiresAt, now]
       );
       await conn.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
@@ -213,8 +212,6 @@ authRouter.post('/unlock', unlockRateLimiter, async (req, res) => {
     setSessionCookie(res, sessionId);
     res.json({
       ok: true,
-      pinSalt: owner.pin_salt,
-      wrappedMasterKey: owner.wrapped_master_key,
       csrfToken,
     });
   } catch {
@@ -233,7 +230,8 @@ authRouter.post('/lock', requireSession, requireCsrf, async (req: AuthenticatedR
       [crypto.randomUUID(), toSqlDateTime()]
     );
   } catch {
-    // Still clear cookie
+    res.clearCookie(SESSION_COOKIE_NAME,{path:'/'});
+    res.status(503).json({error:'لم يتم تأكيد إبطال الجلسة على الخادم'});return;
   }
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
   res.json({ ok: true });
@@ -250,79 +248,61 @@ authRouter.post('/logout', requireSession, requireCsrf, async (req: Authenticate
       [crypto.randomUUID(), toSqlDateTime()]
     );
   } catch {
-    // Still clear cookie
+    res.clearCookie(SESSION_COOKIE_NAME,{path:'/'});
+    res.status(503).json({error:'لم يتم تأكيد إبطال الجلسة على الخادم'});return;
   }
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
   res.json({ ok: true });
 });
 
-authRouter.post(
-  '/change-pin',
-  requireSession,
-  requireCsrf,
-  async (req: AuthenticatedRequest, res) => {
-    const { currentPin, newPin, newPinSalt, newWrappedMasterKey } = req.body as Record<
-      string,
-      unknown
-    >;
 
-    if (
-      typeof currentPin !== 'string' ||
-      !/^\d{6}$/.test(currentPin) ||
-      typeof newPin !== 'string' ||
-      !/^\d{6}$/.test(newPin) ||
-      typeof newPinSalt !== 'string' ||
-      !newPinSalt.trim() ||
-      newPinSalt.length > 255 ||
-      typeof newWrappedMasterKey !== 'string' ||
-      !newWrappedMasterKey ||
-      newWrappedMasterKey.length > 4096 ||
-      !isValidEncryptedField(newWrappedMasterKey)
-    ) {
-      res.status(400).json({ error: 'بيانات تحديث رمز الأمان غير صالحة' });
-      return;
-    }
+authRouter.post('/change-pin',requireSession,requireCsrf,pinGate,async(req,res)=>{
+  try{
+    const {currentPin,newPin}=req.body;
+    if(typeof newPin!=='string'||!/^\d{6}$/.test(newPin))throw Error();
+    await withTransaction(async c=>{
+      const [rows]=await c.query<OwnerRow[]>('SELECT * FROM owner_security WHERE id=1 FOR UPDATE');
+      const owner=rows[0];
+      if(!await checkPin(currentPin,owner.pin_salt,owner.pin_verifier))throw Error();
+      const {salt,hash}=await makeVerifier(newPin);
+      await c.execute('UPDATE owner_security SET pin_salt=?,pin_verifier=?,updated_at=UTC_TIMESTAMP() WHERE id=1',[salt,hash]);
+      await c.query('DELETE FROM sessions');
+      await c.query('DELETE FROM webauthn_challenges');
+      await c.execute("INSERT INTO audit_events VALUES (?, 'pin_changed', 'تغيير رمز الأمان', UTC_TIMESTAMP())",[crypto.randomUUID()]);
+    });
+    res.clearCookie(SESSION_COOKIE_NAME,{path:'/'});
+    res.json({ok:true});
+  }catch{res.status(403).json({error:'تعذر تغيير الرمز'})}
+});
 
-    try {
-      const [owners] = await pool.execute<OwnerRow[]>(
-        'SELECT id, pin_salt, pin_verifier FROM owner_security WHERE id = 1 LIMIT 1'
-      );
-      const owner = owners[0];
-      if (!owner) {
-        res.status(404).json({ error: 'المالك غير مهيأ' });
-        return;
-      }
+authRouter.post('/reauth',requireSession,requireCsrf,pinGate,async(req,res)=>{
+  try{
+    const [rows]=await pool.query<OwnerRow[]>('SELECT pin_salt,pin_verifier FROM owner_security WHERE id=1');
+    if(!await checkPin(req.body.pin,rows[0].pin_salt,rows[0].pin_verifier))throw Error();
+    await resetPinGate(req);
+    res.json({ok:true});
+  }catch{res.status(403).json({error:'تعذر تأكيد الهوية'})}
+});
 
-      const valid = verifyPinConstantTime(currentPin, owner.pin_salt, owner.pin_verifier);
-      const now = toSqlDateTime();
-      if (!valid) {
-        await pool.execute(
-          `INSERT INTO audit_events (id, action, summary, created_at)
-           VALUES (?, 'login_failed', 'فشل التحقق عند محاولة تغيير رمز الأمان', ?)`,
-          [crypto.randomUUID(), now]
-        );
-        res.status(401).json({ error: 'رمز الأمان الحالي غير صحيح' });
-        return;
-      }
-
-      const newVerifier = hashPinVerifier(newPin, newPinSalt);
-      await withTransaction(async (conn) => {
-        await conn.execute(
-          `UPDATE owner_security
-           SET pin_salt = ?, pin_verifier = ?, wrapped_master_key = ?, updated_at = ?
-           WHERE id = 1`,
-          [newPinSalt, newVerifier, newWrappedMasterKey, now]
-        );
-        await conn.execute(
-          `INSERT INTO audit_events (id, action, summary, created_at)
-           VALUES (?, 'pin_changed', 'تم تحديث رمز أمان بنجاح', ?)`,
-          [crypto.randomUUID(), now]
-        );
-      });
-
-      res.json({ ok: true });
-    } catch {
-      res.status(503).json({ error: 'تعذر الحفظ على الخادم' });
-    }
-  }
-);
+authRouter.post('/recover',createRateLimiter(6,600000,'recovery',true),async(req,res)=>{
+  try{
+    const {service,proof,newPin,bundle}=req.body;
+    const result=await withTransaction(async c=>{
+      const [rows]=await c.query<OwnerRow[]>('SELECT wrapped_master_key FROM owner_security WHERE id=1 FOR UPDATE');
+      const current=parseBundle(rows[0].wrapped_master_key);
+      if(!matches(service,current.serviceHash))throw Error();
+      if(!proof)return {box:current.box};
+      if(!matches(proof,current.proofHash)||typeof newPin!=='string'||!/^\d{6}$/.test(newPin))throw Error();
+      const next=parseBundle(bundle);
+      if(next.box.generation!==current.box.generation||next.serviceHash===current.serviceHash||next.proofHash===current.proofHash)throw Error();
+      const {salt,hash}=await makeVerifier(newPin);
+      await c.execute('UPDATE owner_security SET pin_verifier=?,pin_salt=?,wrapped_master_key=?,updated_at=UTC_TIMESTAMP() WHERE id=1',[hash,salt,JSON.stringify(next)]);
+      await c.query('DELETE FROM sessions');
+      await c.query('DELETE FROM webauthn_challenges');
+      await c.query('DELETE FROM biometric_credentials');
+      await c.execute("INSERT INTO audit_events VALUES (?, 'pin_changed','استرداد المالك وإبطال الأجهزة',UTC_TIMESTAMP())",[crypto.randomUUID()]);
+      return {ok:true};
+    });
+    res.json(result);
+  }catch{res.status(403).json({error:'تعذر الاسترداد'})}
+});

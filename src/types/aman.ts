@@ -127,7 +127,7 @@ export interface DecryptedBackupData {
 
 export interface BackupEnvelope {
   format: 'AMAN_ENCRYPTED_VAULT';
-  version: '2.0.0';
+  version: '2.0.0' | '3.0.0';
   app: 'AMAN Windows Desktop Vault';
   createdAt: string;
   salt: string;

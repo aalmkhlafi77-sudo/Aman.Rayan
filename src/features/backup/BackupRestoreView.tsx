@@ -1,7 +1,12 @@
+import {MAX_FILE_BYTES,splitTransfer} from '../../services/transfer';
+import {TransferError} from '../../services/transferClient';
+import {dataAdapter} from '../../adapters';
+import {ApiDataAdapter} from '../../adapters/ApiDataAdapter';
+import {packItem,seal} from '../../services/v3';
+import {backupV3,readBackupV3} from '../../services/v3';
 import React, { useRef, useState } from 'react';
 import { Download, Upload, ShieldCheck, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import {
-  createEncryptedBackupEnvelope,
   decryptBackupEnvelope,
   encryptVaultItemInput,
   validateBackupEnvelopeFormat,
@@ -12,7 +17,7 @@ import type {
   DecryptedBackupData,
   VaultItem,
 } from '../../types/aman';
-import { normalizeCategory, normalizeVaultItem } from '../../utils/normalize';
+import {normalizeUrl} from '../../utils/normalize';
 import type { BatchImportRequest } from '../../adapters/AmanDataAdapter';
 
 interface BackupRestoreViewProps {
@@ -46,8 +51,8 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
 
   const handleExportBackup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (backupPass.length < 6) {
-      onNotify('warning', 'كلمة مرور النسخة الاحتياطية قصيرة', 'استخدم 6 أحرف/أرقام على الأقل');
+    if (backupPass.trim().length < 16) {
+      onNotify('warning', 'كلمة مرور النسخة الاحتياطية قصيرة', 'استخدم 16 محرفاً على الأقل');
       return;
     }
     if (backupPass !== backupPassConfirm) {
@@ -57,7 +62,12 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
 
     setExporting(true);
     try {
-      const envelope = await createEncryptedBackupEnvelope(
+      if(dataAdapter instanceof ApiDataAdapter){
+        await dataAdapter.reauthenticate();
+        // Apply the restore contract before offering a new downloadable archive.
+        splitTransfer(await prepare({items,categories,exportedAt:new Date().toISOString()},true));
+      }
+      const envelope = await backupV3(
         {
           exportedAt: new Date().toISOString(),
           categories,
@@ -69,6 +79,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       const blob = new Blob([JSON.stringify(envelope, null, 2)], {
         type: 'application/json',
       });
+      if(blob.size>MAX_FILE_BYTES)throw Error('تتجاوز النسخة حد الاستعادة 64 MiB. لم يتم تنزيل ملف ناقص.');
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -99,6 +110,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
     setDecryptedPreview(null);
     setRestorePass('');
     try {
+      if(file.size>MAX_FILE_BYTES||!file.name.toLowerCase().endsWith('.aman'))throw Error('ملف غير صالح');
       const text = await file.text();
       const parsed = JSON.parse(text) as unknown;
       if (!validateBackupEnvelopeFormat(parsed)) {
@@ -123,38 +135,77 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
     e.preventDefault();
     if (!stagedEnvelope || !restorePass) return;
     try {
-      const decoded = await decryptBackupEnvelope(stagedEnvelope, restorePass);
+      const decoded=stagedEnvelope.version==='3.0.0'?await readBackupV3(stagedEnvelope,restorePass):await decryptBackupEnvelope(stagedEnvelope,restorePass);
+      if(!Array.isArray(decoded.items)||!Array.isArray(decoded.categories))throw Error('بيانات ناقصة');
+      if(dataAdapter instanceof ApiDataAdapter){
+        const prepared=await prepare(decoded,true);
+        splitTransfer(prepared);
+      }
       setDecryptedPreview(decoded);
     } catch (err) {
       onNotify(
         'error',
-        'تعذر فك التشفير',
+        'تعذرت قراءة النسخة أو التحقق من صلاحيتها',
         err instanceof Error ? err.message : 'كلمة مرور النسخة الاحتياطية غير صحيحة'
       );
     }
   };
 
-  const handleConfirmRestore = async () => {
-    if (!decryptedPreview) return;
-    setRestoring(true);
-    try {
-      const validCategories = decryptedPreview.categories
-        .map((c) => normalizeCategory(c))
-        .filter((c): c is Category => c !== null);
-
-      const encryptedItems = [];
-      for (const rawItem of decryptedPreview.items) {
-        const normalized = normalizeVaultItem(rawItem);
-        encryptedItems.push(await encryptVaultItemInput(masterKey, normalized));
+  const prepare = async (decryptedPreview:DecryptedBackupData,replaceExisting:boolean):Promise<BatchImportRequest>=>{
+      const validCategories=decryptedPreview.categories;
+      const ids=new Set(validCategories.map(c=>c.id));
+      if(ids.size!==validCategories.length||validCategories.some(c=>!c.id||!c.name||!c.createdAt))throw Error('تصنيفات غير صالحة');
+      const online=dataAdapter instanceof ApiDataAdapter;
+      const same = (a: unknown, b: unknown) => {
+        const canonical = (value: unknown) => JSON.stringify(value, (_, v) =>
+          v && typeof v === 'object' && !Array.isArray(v)
+            ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+        if (canonical(a) !== canonical(b))
+          throw Error('تعارض معرّف مع بيانات مختلفة. لم تتم كتابة أي عنصر.');
+      };
+      const pendingCategories = validCategories.filter(c => {
+        const prior = !replaceExisting && online && categories.find(existing => existing.id === c.id);
+        if (!prior) return true;
+        same(c, prior);
+        return false;
+      });
+      const encryptedItems=[];
+      const seen = new Set<string>();
+      for(const raw of decryptedPreview.items){
+        if(!raw.id||!raw.title||!raw.createdAt||!raw.updatedAt||!Array.isArray(raw.urls)||
+           raw.urls.some(url=>typeof url!=='string'||!normalizeUrl(url))||
+           typeof raw.title!=='string'||typeof raw.isFavorite!=='boolean'||
+           ![raw.username,raw.email,raw.password,raw.notes].every(v=>v==null||typeof v==='string')||
+           (raw.categoryId&&!ids.has(raw.categoryId))||
+           ![raw.apiKeys,raw.tokens,raw.secretKeys,raw.licenseKeys,raw.certificates].every(group=>Array.isArray(group)&&
+             group.every(e=>typeof e?.id==='string'&&typeof e?.label==='string'&&typeof e?.value==='string')))
+          throw Error('عنصر غير صالح');
+        if (seen.has(raw.id)) throw Error('معرّف مكرر في النسخة');
+        seen.add(raw.id);
+        const prior = !replaceExisting && online && items.find(existing => existing.id === raw.id);
+        if (prior) {
+          same(raw, prior);
+          continue;
+        }
+        const {id,createdAt,updatedAt,...fields}=raw;
+        encryptedItems.push(online?{...await packItem(masterKey,fields,id),createdAt,updatedAt}:await encryptVaultItemInput(masterKey,fields));
       }
 
-      await onCommitRestore({
+      return {
         items: encryptedItems,
-        categories: validCategories.map((c) => ({ id: c.id, name: c.name })),
+        categories: online?await Promise.all(pendingCategories.map(async c=>({...c,name:await seal(masterKey,'category/'+c.id,c.name)}))):validCategories,
         replaceExisting,
         source: 'aman_restore',
-      });
+      };
+  };
 
+  const busy=useRef(false);
+  const handleConfirmRestore = async () => {
+    if (!decryptedPreview||busy.current) return;
+    busy.current=true;
+    setRestoring(true);
+    try {
+      await onCommitRestore(await prepare(decryptedPreview,replaceExisting));
       setStagedEnvelope(null);
       setStagedFileName('');
       setRestorePass('');
@@ -162,11 +213,12 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       onNotify('success', 'تمت الاستعادة الذرية للنسخة الاحتياطية بنجاح');
     } catch (err) {
       onNotify(
-        'error',
-        'فشلت الاستعادة وتم التراجع للحفاظ على البيانات',
-        err instanceof Error ? err.message : 'تعذر الحفظ على الخادم'
+        err instanceof TransferError && err.state!=='cancelled'?'warning':'error',
+        err instanceof TransferError ? err.message : 'تعذر إتمام الاستعادة',
+        err instanceof TransferError?undefined:err instanceof Error ? err.message : 'تعذر الحفظ على الخادم'
       );
     } finally {
+      busy.current=false;
       setRestoring(false);
     }
   };
@@ -176,7 +228,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
       <div>
         <h2 className="text-xl font-extrabold text-[#f2f5f5]">النسخ الاحتياطي والاستعادة المشفرة (.aman)</h2>
         <p className="mt-1 text-sm text-[#c2cccf]">
-          تشفير PBKDF2-SHA256 و AES-256-GCM متوافق مع صيغة AMAN القياسية (2.0.0)
+          تشفير Argon2id و AES-256-GCM للنسخ الجديدة، مع دعم قراءة النسخ 2.0.0
         </p>
       </div>
 
@@ -204,11 +256,11 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
                 كلمة مرور حماية النسخة *
               </label>
               <input
-                type="password"
+                type="password" autoComplete="off"
                 required
                 value={backupPass}
                 onChange={(e) => setBackupPass(e.target.value)}
-                placeholder="6 خانات أو أكثر"
+                placeholder="16 محرفاً أو أكثر"
                 className="steel-input w-full rounded-xl px-3.5 py-2.5 text-sm"
               />
             </div>
@@ -218,7 +270,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
                 تأكيد كلمة المرور *
               </label>
               <input
-                type="password"
+                type="password" autoComplete="off"
                 required
                 value={backupPassConfirm}
                 onChange={(e) => setBackupPassConfirm(e.target.value)}
@@ -273,7 +325,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
                   <span>تم التحقق من صيغة {stagedEnvelope.format} (الإصدار {stagedEnvelope.version})</span>
                 </div>
                 <input
-                  type="password"
+                  type="password" autoComplete="off"
                   required
                   value={restorePass}
                   onChange={(e) => setRestorePass(e.target.value)}
@@ -312,7 +364,7 @@ export const BackupRestoreView: React.FC<BackupRestoreViewProps> = ({
                 {replaceExisting ? (
                   <div className="steel-recess-deep flex items-start gap-2 rounded-lg border-[#d7aa45]/45 p-2.5 text-[11px] text-[#f0c761]">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>في حال فشل أي خطوة أثناء الحفظ سيتم التراجع التلقائي دون فقدان البيانات.</span>
+                    <span>تُحفظ جميع الدفعات معاً. عند انقطاع الاتصال انتظر تأكيد النتيجة قبل إعادة المحاولة.</span>
                   </div>
                 ) : null}
 

@@ -1,6 +1,6 @@
 import dotenv from 'dotenv';
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 export interface ServerEnvConfig {
   nodeEnv: string;
@@ -203,6 +203,7 @@ export function validateProductionConfig(
     errors.push('PORT must be a valid TCP port (1-65535).');
   }
 
+  if (!Number.isInteger(env.dbPort) || env.dbPort < 1 || env.dbPort > 65535) errors.push('Invalid DB_PORT');
   if (!env.dbHost.trim()) {
     errors.push('DB_HOST must be set in production.');
   }
@@ -225,8 +226,10 @@ export function validateProductionConfig(
   } else {
     try {
       const parsed = new URL(env.publicOrigin);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        errors.push('PUBLIC_ORIGIN must use http:// or https://.');
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        errors.push('PUBLIC_ORIGIN requires a web protocol (http:// or https://). Production requires HTTPS.');
+      } else if (parsed.protocol !== 'https:' || parsed.origin !== env.publicOrigin || isPlaceholderHost(parsed.hostname)) {
+        errors.push('PUBLIC_ORIGIN must be an exact HTTPS origin.');
       }
       if (parsed.hostname.toLowerCase() === 'example.com' || parsed.hostname.toLowerCase().endsWith('.example.com')) {
         errors.push('PUBLIC_ORIGIN cannot use example.com placeholder in production.');
@@ -239,10 +242,51 @@ export function validateProductionConfig(
   errors.push(...validateWebAuthnProductionSettings(env));
 
   if (rawViteAppMode !== undefined && rawViteAppMode !== '' && rawViteAppMode !== 'production') {
-    errors.push(`VITE_APP_MODE in server environment must be "production" when defined (got "${rawViteAppMode}").`);
+    errors.push('VITE_APP_MODE must be production.');
   }
 
   if (errors.length > 0) {
     throw new Error(`AMAN production configuration invalid:\n- ${errors.join('\n- ')}`);
   }
+}
+
+// Run before ensureSchema (which may execute DDL). Never interpolate supplied values in errors.
+export function validateStartup(env: ServerEnvConfig, raw: NodeJS.ProcessEnv) {
+  const requireSetting = (ok: unknown, field: string) => {
+    if (!ok) throw Error('Missing or unsafe configuration: ' + field);
+  };
+  requireSetting(raw.NODE_ENV === (env.isProduction ? 'production' : 'development'), 'NODE_ENV');
+  requireSetting(raw.VITE_APP_MODE === 'production', 'VITE_APP_MODE');
+  for (const name of ['DB_HOST','DB_PORT','DB_NAME','DB_USER','DB_PASSWORD','SESSION_SECRET','PUBLIC_ORIGIN']) {
+    requireSetting(raw[name]?.trim(), name);
+  }
+  requireSetting(/^[0-9]+$/.test(raw.DB_PORT!) && env.dbPort > 0 && env.dbPort <= 65535, 'DB_PORT');
+  requireSetting(Number.isInteger(env.port) && env.port > 0 && env.port <= 65535, 'PORT');
+  requireSetting(['0','1'].includes(raw.AMAN_TRUST_PROXY ?? '0'), 'AMAN_TRUST_PROXY');
+  requireSetting(/^[A-Za-z0-9_-]{1,32}$/.test(raw.AMAN_PEPPER_ID ?? '1'), 'AMAN_PEPPER_ID');
+  requireSetting(/^[a-f0-9]{64}$/i.test(raw.AMAN_AUTH_PEPPER ?? ''), 'AMAN_AUTH_PEPPER');
+  const secrets: [string,string,number][] = [
+    ['DB_PASSWORD',env.dbPassword,16], ['SESSION_SECRET',env.sessionSecret,32],
+    ['AMAN_AUTH_PEPPER',raw.AMAN_AUTH_PEPPER!,64],
+  ];
+  if (env.amanBootstrapToken) secrets.push(['AMAN_BOOTSTRAP_TOKEN',env.amanBootstrapToken,24]);
+  if (raw.AMAN_MIGRATION_TOKEN) secrets.push(['AMAN_MIGRATION_TOKEN',raw.AMAN_MIGRATION_TOKEN,32]);
+  const seen = new Set<string>();
+  for (const [name,value,min] of secrets) {
+    const normalized = value.trim().toLowerCase();
+    requireSetting(!isPlaceholderValue(value) && value.trim().length >= min &&
+      new Set(normalized).size >= 8 && !/^(.{1,16})\1+$/.test(normalized) && !seen.has(normalized),name);
+    seen.add(normalized);
+  }
+  if (!env.isProduction) {
+    requireSetting(['127.0.0.1','localhost'].includes(env.dbHost) &&
+      ['http://localhost:', 'http://127.0.0.1:'].some(base => env.publicOrigin === base + env.port) &&
+      raw.AMAN_TRUST_PROXY !== '1', 'local development only');
+    return;
+  }
+  validateProductionConfig(env, raw.VITE_APP_MODE);
+  requireSetting(env.webauthnOrigin === env.publicOrigin &&
+    env.webauthnRpId === new URL(env.publicOrigin).hostname && env.webauthnRpId.includes('.'),
+    'WEBAUTHN_RP_ID / WEBAUTHN_ORIGIN');
+  requireSetting(raw.AMAN_DB_TARGET === [env.dbHost,env.dbPort,env.dbName,env.dbUser].join('|'), 'AMAN_DB_TARGET');
 }

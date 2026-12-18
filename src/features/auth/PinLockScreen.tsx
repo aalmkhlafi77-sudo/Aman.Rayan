@@ -1,3 +1,5 @@
+import {dataAdapter} from '../../adapters';
+import {ApiDataAdapter} from '../../adapters/ApiDataAdapter';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Fingerprint, Lock, ShieldCheck, Sparkles } from 'lucide-react';
 import { AmanRayanEmblem } from '../../components/AmanRayanEmblem';
@@ -394,6 +396,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   // Mandatory global keyboard-first listener (works immediately without clicking any field)
   useEffect(() => {
     const handleKeyboard = (event: KeyboardEvent) => {
+      if(document.querySelector('dialog[open]'))return;
       if (
         statusPhase === 'unlock-gold' ||
         statusPhase === 'unlock-emerald' ||
@@ -751,6 +754,10 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
           </button>
         </div>
 
+        {mode==='locked'&&!IS_PREVIEW_MODE&&<button type="button" className="relative z-10 mt-2 text-xs text-[#76e5ff]" disabled={statusPhase!=='idle'}
+          onClick={()=>{if(dataAdapter instanceof ApiDataAdapter)void dataAdapter.recover().catch(()=>setErrorMessage('تعذر استرداد الوصول'))}}>
+          استرداد الوصول
+        </button>}
         {/* Secondary Biometric / Windows Hello Action (when enrolled) */}
         {mode === 'locked' && biometricStatus?.enrolled ? (
           <div className="aman-biometric-row relative z-10 mt-3 flex w-full max-w-[340px] flex-col items-center gap-2">
@@ -818,7 +825,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
               </>
             ) : (
               <p className="steel-recess rounded-xl px-3 py-1.5 text-center text-[11px] font-medium text-[#c2cccf]">
-                الدخول البيومتري غير متاح على هذا الجهاز. استخدم رمز PIN.
+                الدخول البيومتري غير متاح على هذا الجهاز. استخدم الرمز وعبارة الفتح.
               </p>
             )}
           </div>

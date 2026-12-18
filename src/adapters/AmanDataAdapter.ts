@@ -17,15 +17,17 @@ export interface AuthStatusResponse {
 }
 
 export interface UnlockResponse {
+  key?:CryptoKey;
   pinSalt: string;
   wrappedMasterKey: string;
   csrfToken?: string;
 }
 
 export interface BatchImportRequest {
-  items: EncryptedVaultItemInput[];
+  items: (EncryptedVaultItemInput & {id?:string;createdAt?:string;updatedAt?:string})[];
   categories: CategoryInput[];
   replaceExisting?: boolean;
+  fingerprint?:string;
   source: 'excel' | 'aman_restore';
 }
 
@@ -56,7 +58,7 @@ export interface AmanDataAdapter {
   getBiometricStatus(): Promise<BiometricStatus>;
   enrollBiometric(pin: string, masterKey: CryptoKey): Promise<BiometricStatus>;
   replaceBiometric(pin: string, masterKey: CryptoKey): Promise<BiometricStatus>;
-  removeBiometric(pin: string): Promise<void>;
+  removeBiometric(pin: string,deviceId?:string): Promise<void>;
   unlockWithBiometric(): Promise<{ masterKey: CryptoKey }>;
 
   getVault(): Promise<VaultSnapshot>;
