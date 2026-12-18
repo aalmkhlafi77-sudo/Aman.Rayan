@@ -81,7 +81,7 @@ interface VaultDashboardProps {
   onChangePin: (currentPin: string, newPin: string) => Promise<void>;
   onEnrollBiometric: (pin: string) => Promise<void>;
   onReplaceBiometric: (pin: string) => Promise<void>;
-  onRemoveBiometric: (pin: string) => Promise<void>;
+  onRemoveBiometric: (pin: string,deviceId?:string) => Promise<void>;
   onWipeVault: (pin: string) => Promise<void>;
   onReloadVault: () => Promise<void>;
   onLock: () => Promise<void>;
@@ -146,6 +146,14 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
     [categories]
   );
 
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { categoryId } of items) {
+      if (categoryId) counts.set(categoryId, (counts.get(categoryId) ?? 0) + 1);
+    }
+    return counts;
+  }, [items]);
+
   const filteredItems = useMemo(() => {
     const queryNorm = normalizeArabic(searchQuery);
 
@@ -169,7 +177,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       return haystack.includes(queryNorm);
     });
 
-    return [...list].sort((a, b) => {
+    return list.sort((a, b) => {
       if (sortMode === 'title') {
         return a.title.localeCompare(b.title, 'ar');
       }
@@ -179,6 +187,19 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       return b.updatedAt.localeCompare(a.updatedAt);
     });
   }, [activeSection, items, searchQuery, selectedCategoryId, sortMode]);
+
+  const [pageIndex, setPageIndex] = useState(0);
+  const pageSize = 48;
+  const pages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
+  const page = Math.min(pageIndex, pages - 1);
+  const visibleItems = filteredItems.slice(page * pageSize, (page + 1) * pageSize);
+  const resultsTop = React.useRef<HTMLDivElement>(null);
+  const changePage = (next: number) => {
+    setPageIndex(next);
+    setRevealedCards({});
+    resultsTop.current?.focus({ preventScroll: true });
+    resultsTop.current?.scrollIntoView({ block: 'start' });
+  };
 
   const handleCopySecret = async (
     value: string,
@@ -391,7 +412,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 key={nav.id}
                 type="button"
                 onClick={() => {
-                  setActiveSection(nav.id);
+                  setPageIndex(0); setActiveSection(nav.id);
                   if (nav.id === 'audit') {
                     void onRefreshAudit();
                   }
@@ -426,7 +447,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
             <button
               type="button"
               onClick={() => {
-                setSelectedCategoryId('all');
+                setPageIndex(0); setSelectedCategoryId('all');
                 setMobileMenuOpen(false);
               }}
               className={`flex w-full items-center gap-2 rounded-xl px-3 py-2 text-xs font-semibold transition ${
@@ -443,7 +464,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   key={cat.id}
                   type="button"
                   onClick={() => {
-                    setSelectedCategoryId(cat.id);
+                    setPageIndex(0); setSelectedCategoryId(cat.id);
                     setMobileMenuOpen(false);
                   }}
                   className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-semibold transition ${
@@ -456,7 +477,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                       catActive ? 'text-[#76e5ff]' : 'text-[#94a4a9]'
                     }`}
                   >
-                    {items.filter((i) => i.categoryId === cat.id).length}
+                    {categoryCounts.get(cat.id) ?? 0}
                   </span>
                 </button>
               );
@@ -534,7 +555,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 <input
                   type="search"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => { setPageIndex(0); setSearchQuery(e.target.value); }}
                   placeholder="بحث بالعنوان، المستخدم، البريد، الرابط..."
                   className="steel-search w-full rounded-xl py-2 pr-9 pl-3 text-xs sm:text-sm"
                 />
@@ -578,7 +599,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   <select
                     value={sortMode}
-                    onChange={(e) => setSortMode(e.target.value as SortMode)}
+                    onChange={(e) => { setPageIndex(0); setSortMode(e.target.value as SortMode); }}
                     className="steel-input rounded-xl px-3 py-1.5 text-xs font-semibold"
                   >
                     <option value="updated">الأحدث تحديثاً</option>
@@ -611,6 +632,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                 </div>
               </div>
 
+              <div ref={resultsTop} tabIndex={-1} className="scroll-mt-24 outline-none" />
               {/* Empty State */}
               {filteredItems.length === 0 ? (
                 <div className="steel-plate rounded-2xl p-1.5">
@@ -668,7 +690,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/8">
-                          {filteredItems.map((item) => (
+                          {visibleItems.map((item) => (
                             <tr
                               key={item.id}
                               onClick={() => setDetailItem(item)}
@@ -751,7 +773,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                       : 'grid grid-cols-1 gap-2.5 md:grid-cols-2'
                   }
                 >
-                  {filteredItems.map((item) => {
+                  {visibleItems.map((item) => {
                     const catName = item.categoryId ? categoryMap.get(item.categoryId) : undefined;
                     const secretsTotal =
                       item.apiKeys.length +
@@ -986,6 +1008,15 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
                   })}
                 </div>
               )}
+              {pages > 1 && (
+                <nav aria-label="صفحات العناصر" className="flex flex-wrap items-center justify-center gap-3 py-3 text-xs text-[#f2f5f5]">
+                  <button type="button" className="steel-btn-secondary rounded-xl px-4 py-2 disabled:opacity-40"
+                    disabled={page === 0} onClick={() => changePage(page - 1)}>السابق</button>
+                  <span aria-live="polite">{page + 1} من {pages}</span>
+                  <button type="button" className="steel-btn-secondary rounded-xl px-4 py-2 disabled:opacity-40"
+                    disabled={page + 1 >= pages} onClick={() => changePage(page + 1)}>التالي</button>
+                </nav>
+              )}
             </div>
           ) : activeSection === 'generator' ? (
             <PasswordGeneratorView
@@ -1057,7 +1088,7 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
       </div>
 
       {/* Create / Edit Modal */}
-      <VaultItemModal
+      <VaultItemModal key={editingItem?.id || (editorOpen?"create":"closed")}
         open={editorOpen}
         editingItem={editingItem}
         categories={categories}

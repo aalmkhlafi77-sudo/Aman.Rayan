@@ -10,8 +10,7 @@ export const MAX_URL_COUNT = 20;
 export const MAX_URL_LENGTH = 2048;
 export const MAX_CATEGORY_NAME_LENGTH = 120;
 export const MAX_AUDIT_SUMMARY_LENGTH = 500;
-export const MAX_BATCH_ITEMS = 2000;
-export const MAX_BATCH_CATEGORIES = 200;
+export { MAX_BATCH_ITEMS, MAX_BATCH_CATEGORIES } from '../../src/services/transfer';
 
 export const ALLOWED_AUDIT_ACTIONS = new Set([
   'login_success',

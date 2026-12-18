@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS owner_security (
 
 CREATE TABLE IF NOT EXISTS categories (
   id CHAR(36) NOT NULL,
-  name VARCHAR(255) NOT NULL,
+  name TEXT NOT NULL,
   created_at DATETIME NOT NULL,
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
 CREATE TABLE IF NOT EXISTS sessions (
   id VARCHAR(128) NOT NULL,
   csrf_token VARCHAR(128) NOT NULL,
+  last_seen DATETIME NOT NULL,
   expires_at DATETIME NOT NULL,
   created_at DATETIME NOT NULL,
   PRIMARY KEY (id),
@@ -100,3 +101,37 @@ CREATE TABLE IF NOT EXISTS webauthn_challenges (
   INDEX idx_webauthn_expires (expires_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+
+
+CREATE TABLE IF NOT EXISTS aman_limits (
+  bucket CHAR(64) PRIMARY KEY, hits INT UNSIGNED NOT NULL, until_ms BIGINT NOT NULL,
+  next_ms BIGINT NOT NULL, INDEX expiry(until_ms)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS aman_migrations (
+  operation_id CHAR(36) PRIMARY KEY, source_hash CHAR(64) NOT NULL, token_hash CHAR(64) NOT NULL,
+  expires_at DATETIME NOT NULL, INDEX expiry(expires_at)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS aman_staging (
+  operation_id CHAR(36) NOT NULL, seq INT UNSIGNED NOT NULL, payload LONGTEXT NOT NULL,
+  PRIMARY KEY(operation_id,seq), FOREIGN KEY(operation_id) REFERENCES aman_migrations(operation_id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS aman_imports (
+  fingerprint CHAR(64) PRIMARY KEY, created_at DATETIME NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS aman_transfers (
+  operation CHAR(36) PRIMARY KEY,
+  session_id CHAR(64) NOT NULL,
+  manifest TEXT NOT NULL,
+  state ENUM('pending','committed','cancelled') NOT NULL,
+  expires_at DATETIME NOT NULL,
+  INDEX expiry (state,expires_at)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS aman_transfer_parts (
+  operation CHAR(36) NOT NULL, seq INT UNSIGNED NOT NULL,
+  payload LONGTEXT NOT NULL, PRIMARY KEY(operation,seq),
+  FOREIGN KEY(operation) REFERENCES aman_transfers(operation) ON DELETE CASCADE
+) ENGINE=InnoDB;

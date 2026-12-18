@@ -20,12 +20,18 @@ const EXCEL_COLUMNS = [
 
 function serializeSecrets(entries: SecretEntry[]): string {
   if (!entries.length) return '';
+  if(entries.some(e=>!e.label||e.label.trim()!==e.label||e.label==='AMAN-JSON'||/[|:]/.test(e.label)||e.value.includes('|')||e.value.trim()!==e.value))return 'AMAN-JSON:'+JSON.stringify(entries);
   return entries.map((e) => `${e.label}: ${e.value}`).join(' | ');
 }
 
 function parseSecretsCell(raw: string): SecretEntry[] {
   const clean = raw.trim();
   if (!clean) return [];
+  if(clean.startsWith('AMAN-JSON:')){
+    const rows=JSON.parse(clean.slice(10));
+    if(!Array.isArray(rows)||!rows.every(r=>typeof r?.label==='string'&&typeof r?.value==='string'&&typeof r?.id==='string'))throw Error('بيانات غير صالحة');
+    return rows;
+  }
   return clean
     .split('|')
     .map((part) => part.trim())
@@ -47,7 +53,7 @@ function parseSecretsCell(raw: string): SecretEntry[] {
     });
 }
 
-export function exportVaultToXlsx(items: VaultItem[], categories: Category[]): void {
+export function exportVaultToXlsx(items: VaultItem[], categories: Category[],full=false): void {
   const categoryMap = new Map(categories.map((c) => [c.id, c.name]));
 
   const rows = items.map((item) => ({
@@ -55,17 +61,19 @@ export function exportVaultToXlsx(items: VaultItem[], categories: Category[]): v
     التصنيف: item.categoryId ? categoryMap.get(item.categoryId) || '' : '',
     'اسم المستخدم': item.username || '',
     'البريد الإلكتروني': item.email || '',
-    'كلمة المرور': item.password || '',
+    'كلمة المرور': full?item.password || '':'',
     الروابط: item.urls.join(' , '),
-    'مفاتيح API': serializeSecrets(item.apiKeys),
-    'الرموز (Tokens)': serializeSecrets(item.tokens),
-    'المفاتيح السرية': serializeSecrets(item.secretKeys),
-    'مفاتيح الترخيص': serializeSecrets(item.licenseKeys),
-    الشهادات: serializeSecrets(item.certificates),
-    الملاحظات: item.notes || '',
+    'مفاتيح API': full?serializeSecrets(item.apiKeys):'',
+    'الرموز (Tokens)': full?serializeSecrets(item.tokens):'',
+    'المفاتيح السرية': full?serializeSecrets(item.secretKeys):'',
+    'مفاتيح الترخيص': full?serializeSecrets(item.licenseKeys):'',
+    الشهادات: full?serializeSecrets(item.certificates):'',
+    الملاحظات: full?item.notes || '':'',
     مفضل: item.isFavorite ? 'نعم' : 'لا',
   }));
 
+  if(rows.some(row=>Object.values(row).some(v=>typeof v==='string'&&v.length>32767)))
+    throw Error('تجاوز نص حد خلية Excel. استخدم النسخ المشفرة لحفظه كاملاً.');
   const worksheet = XLSX.utils.json_to_sheet(rows, {
     header: [...EXCEL_COLUMNS],
   });
@@ -107,6 +115,7 @@ export interface ExcelPreviewRow {
 }
 
 export interface ExcelImportPreview {
+  fingerprint:string;
   fileName: string;
   totalRows: number;
   validCount: number;
@@ -126,24 +135,19 @@ export async function parseAndValidateXlsx(
     throw new Error('يرجى اختيار ملف Excel حقيقي بصيغة .xlsx فقط');
   }
 
-  const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: 'array' });
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) {
-    throw new Error('ملف Excel فارغ ولا يحتوي على أوراق عمل');
-  }
-
-  const sheet = workbook.Sheets[firstSheetName];
-  const rawMatrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-  if (rawMatrix.length < 2) {
-    throw new Error('ورقة العمل لا تحتوي على صفوف بيانات صالحة');
-  }
-
-  const headers = (rawMatrix[0] || []).map((h) => safeString(h).trim());
-  const requiredColumns = ['العنوان'];
-  const missingColumns = requiredColumns.filter((col) => !headers.includes(col));
-
-  const rawObjects = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+  if(file.size>5242880)throw Error('حجم الملف يتجاوز 5 MiB');
+  const buffer=await file.arrayBuffer();
+  const fingerprint=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buffer)),b=>b.toString(16).padStart(2,'0')).join('');
+  const worker=new Worker(new URL('./excel.worker.ts',import.meta.url),{type:'module'});
+  const {matrix:rawMatrix,rows:rawObjects}=await new Promise<ReturnType<typeof import('./workbook').readWorkbook>>((resolve,reject)=>{
+    const bad=()=>reject(Error('ملف تالف أو غير مدعوم. تحقق من العنوان وحدود الحجم وخلو الملف من الصيغ والروابط الخارجية.'));
+    const timer=setTimeout(bad,12000);
+    worker.onerror=()=>{clearTimeout(timer);bad()};
+    worker.onmessage=e=>{clearTimeout(timer);e.data?resolve(e.data):bad()};
+    worker.postMessage(buffer,[buffer]);
+  }).finally(()=>worker.terminate());
+  if(rawMatrix.length<2)throw Error('ملف فارغ');
+  const missingColumns:string[]=[];
   const existingTitles = new Set(existingItems.map((i) => normalizeArabic(i.title)));
   const existingCategoryByNorm = new Map(
     existingCategories.map((c) => [normalizeArabic(c.name), c])
@@ -280,7 +284,7 @@ export async function parseAndValidateXlsx(
   });
 
   return {
-    fileName: file.name,
+    fingerprint,fileName: file.name,
     totalRows: rows.length,
     validCount: rows.filter((r) => r.status === 'valid').length,
     duplicateCount: rows.filter((r) => r.status === 'duplicate').length,

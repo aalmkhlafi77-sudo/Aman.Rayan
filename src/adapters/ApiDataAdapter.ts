@@ -1,3 +1,7 @@
+import {runTransfer,resolveTransfer,TransferError} from '../services/transferClient';
+import {ask,askPin,newBundle} from '../services/dialog';
+import {migrateClient} from '../services/migrate';
+import {openWithSecret,openBox,runtimeKey,type KeyBox} from '../services/v3';
 import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
@@ -57,6 +61,9 @@ export class ApiDataAdapter implements AmanDataAdapter {
       : {};
 
     if (!response.ok) {
+      if(response.status===401&&!url.startsWith('/api/auth/')){
+        this.csrfToken='';window.dispatchEvent(new Event('aman-session-ended'));
+      }
       const serverMessage =
         typeof (payload as { error?: unknown }).error === 'string'
           ? (payload as { error: string }).error
@@ -79,30 +86,44 @@ export class ApiDataAdapter implements AmanDataAdapter {
     return this.request<AuthStatusResponse>('/api/auth/status', { method: 'GET' });
   }
 
-  async setupOwner(
-    pin: string,
-    pinSalt: string,
-    wrappedMasterKey: string,
-    bootstrapToken?: string
-  ): Promise<{ csrfToken?: string }> {
-    const cleanToken = (bootstrapToken || '').trim();
-    if (!cleanToken) {
-      throw new Error('رمز التأسيس الأولي (Bootstrap Token) مطلوب في وضع الإنتاج');
-    }
-    return this.request<{ csrfToken?: string }>('/api/auth/setup', {
-      method: 'POST',
-      headers: {
-        'X-AMAN-Bootstrap-Token': cleanToken,
-      },
-      body: JSON.stringify({ pin, pinSalt, wrappedMasterKey }),
+  private post<T>(path:string,body:unknown):Promise<T>{
+    return this.request<T>('/api/auth/'+path,{method:'POST',body:JSON.stringify(body)});
+  }
+
+  async setupOwner(pin:string,_unused:string,_wrapped:string,bootstrapToken?:string){
+    const {bundle}=await newBundle();
+    return this.request<{csrfToken?:string}>('/api/auth/setup',{
+      method:'POST',headers:{'X-AMAN-Bootstrap-Token':bootstrapToken||''},body:JSON.stringify({pin,bundle})
     });
   }
 
-  async unlock(pin: string): Promise<UnlockResponse> {
-    return this.request<UnlockResponse>('/api/auth/unlock', {
-      method: 'POST',
-      body: JSON.stringify({ pin }),
-    });
+  async unlock(pin:string):Promise<UnlockResponse>{
+    const result=await this.post<{box:KeyBox;migrationRequired?:boolean}>('unlock',{pin});
+    if(result.migrationRequired){
+      await migrateClient(pin,(step,body)=>this.post('migration/'+step,body));
+      this.csrfToken='';
+      try{sessionStorage.setItem('aman.upgraded','1')}catch{}
+      location.reload();
+      throw Error('تمت الترقية. افتح الخزنة مجدداً');
+    }
+    const [phrase]=await ask('فتح الخزنة',['عبارة الفتح أو مفتاح الاسترداد']);
+    const {key,proof}=await openWithSecret(result.box,phrase);
+    await this.post('unlock',{pin,proof});
+    return {key,pinSalt:'',wrappedMasterKey:''};
+  }
+
+  async recover(){
+    const [service,secret]=await ask('استرداد الوصول',['رمز استرداد الخدمة','مفتاح فك التشفير أو العبارة']);
+    const {box}=await this.post<{box:KeyBox}>('recover',{service});
+    const {dek,proof}=await openWithSecret(box,secret);
+    const [newPin,confirm]=await ask('تعيين رمز العجلات',['الرمز الجديد','تأكيد الرمز'],'ستُلغى الجلسات والأجهزة والرموز السابقة.');
+    if(!/^\d{6}$/.test(newPin)||newPin!==confirm)throw Error('تحقق من رمز العجلات');
+    const {bundle}=await newBundle(dek,box.generation);
+    await this.post('recover',{service,proof,newPin,bundle});
+    location.reload();
+  }
+  async reauthenticate(){
+    await this.post('reauth',{pin:await askPin()});
   }
 
   async lock(): Promise<void> {
@@ -114,21 +135,9 @@ export class ApiDataAdapter implements AmanDataAdapter {
     this.csrfToken = '';
   }
 
-  async changePin(
-    currentPin: string,
-    newPin: string,
-    newPinSalt: string,
-    newWrappedMasterKey: string
-  ): Promise<void> {
-    await this.request('/api/auth/change-pin', {
-      method: 'POST',
-      body: JSON.stringify({
-        currentPin,
-        newPin,
-        newPinSalt,
-        newWrappedMasterKey,
-      }),
-    });
+  async changePin(currentPin:string,newPin:string){
+    await this.post('change-pin',{currentPin,newPin});
+    this.csrfToken='';
   }
 
   async getBiometricStatus(): Promise<BiometricStatus> {
@@ -140,6 +149,9 @@ export class ApiDataAdapter implements AmanDataAdapter {
     pin: string,
     masterKey: CryptoKey
   ): Promise<BiometricStatus> {
+    const {box}=await this.post<{box:KeyBox}>('unlock',{pin});
+    const [phrase]=await ask('تفويض ربط الجهاز',['عبارة الفتح']);
+    const {dek}=await openBox(box,phrase);
     const base = `/api/auth/biometric/${operation}`;
     const { options, prfInput } = await this.request<{
       options: PublicKeyCredentialCreationOptionsJSON;
@@ -152,7 +164,7 @@ export class ApiDataAdapter implements AmanDataAdapter {
     const enrollmentResult = await performBiometricEnrollment({
       options,
       prfInput,
-      masterKey,
+      masterKey:dek,
       onStageAssertion: (challenge, registrationResponse) =>
         this.request<StagedAssertionChallenge>(`${base}/stage`, {
           method: 'POST',
@@ -193,10 +205,13 @@ export class ApiDataAdapter implements AmanDataAdapter {
     return this.runRegistrationFlow('replace', pin, masterKey);
   }
 
-  async removeBiometric(pin: string): Promise<void> {
+  async devices(){
+    return this.request<{id:string;created:string;updated:string;synced:boolean}[]>('/api/auth/biometric/devices');
+  }
+  async removeBiometric(pin: string,deviceId?:string): Promise<void> {
     await this.request('/api/auth/biometric/remove', {
       method: 'POST',
-      body: JSON.stringify({ pin }),
+      body: JSON.stringify({pin,deviceId}),
     });
   }
 
@@ -230,7 +245,7 @@ export class ApiDataAdapter implements AmanDataAdapter {
         assertion.prfOutputCopy,
         verifyResp.hkdfSalt
       );
-      return { masterKey };
+      return { masterKey:await runtimeKey(masterKey) };
     } finally {
       zeroUint8Array(assertion.prfOutputCopy);
     }
@@ -277,13 +292,38 @@ export class ApiDataAdapter implements AmanDataAdapter {
     });
   }
 
+  private transferring = false;
+  private sendPart = (url:string, body:object) =>
+    this.request<{operation?:string;state?:string;ok?:boolean}>(url,{method:'POST',body:JSON.stringify(body),signal:AbortSignal.timeout(120000)});
+
+  async reconcileTransfers(){
+    const results:string[]=[];
+    let pending:string[];
+    try{pending=Object.keys(localStorage).filter(k=>k.startsWith('aman.pending.'))}
+    catch{return results} // Storage unavailable: allow reading, never start a transfer without a receipt.
+    for(const key of pending){
+      const state=await resolveTransfer(this.sendPart,key.slice('aman.pending.'.length)).catch(()=>null);
+      if(!state){results.push('unknown');continue}
+      localStorage.removeItem(key);
+      results.push(state);
+    }
+    return results;
+  }
+
   async batchImport(payload: BatchImportRequest): Promise<BatchImportResponse> {
-    const endpoint =
-      payload.source === 'aman_restore' ? '/api/restore' : '/api/vault/import';
-    return this.request<BatchImportResponse>(endpoint, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    if(this.transferring)throw Error('عملية أخرى قيد التنفيذ');
+    this.transferring=true;
+    try{
+      if(Object.keys(localStorage).some(k=>k.startsWith('aman.pending.')))throw new TransferError('unknown');
+      await runTransfer(payload,this.sendPart,askPin,
+        op=>localStorage.setItem('aman.pending.'+op,'1'),
+        op=>localStorage.removeItem('aman.pending.'+op));
+      try{
+        const {items,categories}=await this.request<VaultSnapshot>('/api/vault',{method:'GET',signal:AbortSignal.timeout(120000)});
+        if(!Array.isArray(items)||!Array.isArray(categories))throw Error();
+        return {items,categories,importedCount:payload.items.length};
+      }catch{throw new TransferError('committed')}
+    }finally{this.transferring=false}
   }
 
   async getAuditEvents(): Promise<AuditEvent[]> {
@@ -300,7 +340,7 @@ export class ApiDataAdapter implements AmanDataAdapter {
   async saveSettings(settings: AppSettings): Promise<AppSettings> {
     return this.request<AppSettings>('/api/settings', {
       method: 'PUT',
-      body: JSON.stringify(settings),
+      body: JSON.stringify({...settings,pin:await askPin()}),
     });
   }
 

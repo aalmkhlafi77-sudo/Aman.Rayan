@@ -1,3 +1,5 @@
+import {checkPin,digest} from '../security/verifier';
+import {pinGate,resetPinGate} from '../middleware/security';
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
@@ -13,7 +15,6 @@ import {
 import {
   generateRandomToken,
   isValidEncryptedField,
-  verifyPinConstantTime,
 } from '../security/crypto';
 import {
   buildBiometricAuthenticationOptions,
@@ -96,6 +97,13 @@ function isValidSaltString(value: unknown): value is string {
   );
 }
 
+biometricRouter.get('/devices',requireSession,async(_req,res)=>{
+  try{
+    const [rows]=await pool.query<BiometricCredentialRow[]>('SELECT id,created_at,updated_at,backed_up FROM biometric_credentials WHERE owner_id=1 ORDER BY created_at ASC');
+    res.json(rows.map(r=>({id:r.id,created:r.created_at,updated:r.updated_at,synced:Boolean(r.backed_up)})));
+  }catch{res.status(503).json({error:'تعذر تحميل الأجهزة'})}
+});
+
 biometricRouter.get('/status', async (_req, res) => {
   try {
     const webauthn = resolveWebAuthnConfig(serverEnv);
@@ -167,7 +175,7 @@ async function handleBeginRegistration(
       return;
     }
 
-    if (!verifyPinConstantTime(pin, owner.pin_salt, owner.pin_verifier)) {
+    if (!await checkPin(pin, owner.pin_salt, owner.pin_verifier)) {
       await pool.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
          VALUES (?, 'login_failed', 'فشل التحقق من رمز PIN عند محاولة إدارة الدخول البيومتري', ?)`,
@@ -177,18 +185,16 @@ async function handleBeginRegistration(
       return;
     }
 
+    await resetPinGate(req);
     const [existingCreds] = await pool.execute<BiometricCredentialRow[]>(
-      'SELECT credential_id, transports FROM biometric_credentials WHERE owner_id = 1'
+      'SELECT credential_id, transports, prf_input FROM biometric_credentials WHERE owner_id = 1'
     );
 
-    if (operation === 'enroll' && existingCreds.length > 0) {
-      res.status(409).json({
-        error: 'الدخول البيومتري مفعل مسبقاً — يمكنك استخدام إعادة التسجيل',
-      });
-      return;
+    if ((operation==='enroll'&&existingCreds.length>=10)||(operation==='replace'&&existingCreds.length>1)){
+      res.status(409).json({error:'راجع قائمة الاعتمادات قبل المتابعة'});return;
     }
-
-    const prfInput = generatePrfInputBase64Url();
+    // The PRF input is public. Each credential has its own PRF key and HKDF salt.
+    const prfInput = existingCreds[0]?.prf_input || generatePrfInputBase64Url();
     const options = await buildBiometricRegistrationOptions({
       rpName: webauthn.rpName,
       rpId: webauthn.rpId,
@@ -209,7 +215,7 @@ async function handleBeginRegistration(
     const expiresAt = toSqlDateTime(new Date(Date.now() + WEBAUTHN_CHALLENGE_TTL_MS));
 
     await withTransaction(async (conn) => {
-      await conn.execute('DELETE FROM webauthn_challenges WHERE expires_at <= NOW()');
+      await conn.execute('DELETE FROM webauthn_challenges WHERE expires_at <= UTC_TIMESTAMP()');
       await conn.execute(
         `INSERT INTO webauthn_challenges
           (id, challenge, operation, session_id, prf_input, staged_credential_json, expires_at, created_at)
@@ -301,8 +307,13 @@ async function handleVerifyRegistration(
       }
 
       const now = toSqlDateTime();
+      const [active]=await conn.query<BiometricCredentialRow[]>('SELECT prf_input FROM biometric_credentials WHERE owner_id=1 FOR UPDATE');
+      if(active.some(r=>r.prf_input!==challengeRow.prf_input)||active.length>=10||(operation==='replace'&&active.length>1))
+        throw Error('Device list changed');
       if (operation === 'replace') {
         await conn.execute('DELETE FROM biometric_credentials WHERE owner_id = 1');
+        await conn.execute('DELETE FROM sessions');
+        await conn.execute('DELETE FROM webauthn_challenges');
       }
 
       await conn.execute(
@@ -556,8 +567,13 @@ async function handleFinalizeStagedRegistration(
       }
 
       const now = toSqlDateTime();
+      const [active]=await conn.query<BiometricCredentialRow[]>('SELECT prf_input FROM biometric_credentials WHERE owner_id=1 FOR UPDATE');
+      if(active.some(r=>r.prf_input!==challengeRow.prf_input)||active.length>=10||(operation==='replace'&&active.length>1))
+        throw Error('Device list changed');
       if (operation === 'replace') {
         await conn.execute('DELETE FROM biometric_credentials WHERE owner_id = 1');
+        await conn.execute('DELETE FROM sessions');
+        await conn.execute('DELETE FROM webauthn_challenges');
       }
 
       await conn.execute(
@@ -611,7 +627,7 @@ biometricRouter.post(
   '/enroll/options',
   requireSession,
   requireCsrf,
-  enrollLimiter,
+  enrollLimiter, pinGate,
   (req: AuthenticatedRequest, res) => handleBeginRegistration(req, res, 'enroll')
 );
 biometricRouter.post(
@@ -640,7 +656,7 @@ biometricRouter.post(
   '/replace/options',
   requireSession,
   requireCsrf,
-  enrollLimiter,
+  enrollLimiter, pinGate,
   (req: AuthenticatedRequest, res) => handleBeginRegistration(req, res, 'replace')
 );
 biometricRouter.post(
@@ -706,7 +722,7 @@ biometricRouter.post('/options', authOptionsLimiter, async (_req, res) => {
     const expiresAt = toSqlDateTime(new Date(Date.now() + WEBAUTHN_CHALLENGE_TTL_MS));
 
     await withTransaction(async (conn) => {
-      await conn.execute('DELETE FROM webauthn_challenges WHERE expires_at <= NOW()');
+      await conn.execute('DELETE FROM webauthn_challenges WHERE expires_at <= UTC_TIMESTAMP()');
       await conn.execute(
         `INSERT INTO webauthn_challenges
           (id, challenge, operation, session_id, prf_input, staged_credential_json, expires_at, created_at)
@@ -742,6 +758,8 @@ biometricRouter.post('/verify', authVerifyLimiter, async (req, res) => {
     const now = toSqlDateTime();
 
     const outcome = await withTransaction(async (conn) => {
+      const [owners]=await conn.query<RowDataPacket[]>('SELECT pin_verifier FROM owner_security WHERE id=1 FOR UPDATE');
+      if(!owners[0]?.pin_verifier.startsWith('argon2id:'))throw Error('Migration required');
       const [challengeRows] = await conn.execute<ChallengeRow[]>(
         `SELECT * FROM webauthn_challenges
          WHERE challenge = ? AND operation = 'authenticate'
@@ -836,14 +854,14 @@ biometricRouter.post('/verify', authVerifyLimiter, async (req, res) => {
       const csrfToken = generateRandomToken(24);
       const expiresAt = toSqlDateTime(new Date(Date.now() + 12 * 60 * 60 * 1000));
 
-      await conn.execute('DELETE FROM sessions WHERE expires_at <= NOW()');
+      await conn.execute('DELETE FROM sessions WHERE expires_at <= UTC_TIMESTAMP()');
       if (typeof priorSessionId === 'string' && priorSessionId) {
-        await conn.execute('DELETE FROM sessions WHERE id = ?', [priorSessionId]);
+        await conn.execute('DELETE FROM sessions WHERE id = ?', [digest(priorSessionId)]);
       }
       await conn.execute(
-        `INSERT INTO sessions (id, csrf_token, expires_at, created_at)
-         VALUES (?, ?, ?, ?)`,
-        [sessionId, csrfToken, expiresAt, now]
+        `INSERT INTO sessions (id, csrf_token, expires_at, created_at,last_seen)
+         VALUES (?, ?, ?, ?,UTC_TIMESTAMP())`,
+        [digest(sessionId), csrfToken, expiresAt, now]
       );
       await conn.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
@@ -883,7 +901,7 @@ biometricRouter.post(
   '/remove',
   requireSession,
   requireCsrf,
-  manageLimiter,
+  manageLimiter, pinGate,
   async (req: AuthenticatedRequest, res) => {
     const { pin } = req.body as { pin?: unknown };
     if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) {
@@ -901,7 +919,7 @@ biometricRouter.post(
         return;
       }
 
-      if (!verifyPinConstantTime(pin, owner.pin_salt, owner.pin_verifier)) {
+      if (!await checkPin(pin, owner.pin_salt, owner.pin_verifier)) {
         await pool.execute(
           `INSERT INTO audit_events (id, action, summary, created_at)
            VALUES (?, 'login_failed', 'فشل التحقق من رمز PIN عند محاولة إلغاء الدخول البيومتري', ?)`,
@@ -913,7 +931,13 @@ biometricRouter.post(
 
       const now = toSqlDateTime();
       await withTransaction(async (conn) => {
-        await conn.execute('DELETE FROM biometric_credentials WHERE owner_id = 1');
+        const {deviceId}=req.body;
+        if(deviceId!==undefined){
+          if(typeof deviceId!=='string'||deviceId.length!==36)throw Error('Invalid device');
+          const [removed]=await conn.execute<import('mysql2').ResultSetHeader>('DELETE FROM biometric_credentials WHERE id=? AND owner_id=1',[deviceId]);
+          if(removed.affectedRows!==1)throw Error('Unknown credential');
+        }else await conn.execute('DELETE FROM biometric_credentials WHERE owner_id=1');
+        await conn.execute('DELETE FROM sessions');
         await conn.execute('DELETE FROM webauthn_challenges');
         await conn.execute(
           `INSERT INTO audit_events (id, action, summary, created_at)

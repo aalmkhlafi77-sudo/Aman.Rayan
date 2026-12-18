@@ -1,3 +1,7 @@
+import {TransferError} from '../../services/transferClient';
+import {dataAdapter} from '../../adapters';
+import {ApiDataAdapter} from '../../adapters/ApiDataAdapter';
+import {packItem,seal} from '../../services/v3';
 import React, { useRef, useState } from 'react';
 import {
   FileSpreadsheet,
@@ -38,6 +42,7 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
   const [preview, setPreview] = useState<ExcelImportPreview | null>(null);
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [committing, setCommitting] = useState(false);
+  const [full,setFull]=useState(false);
   const [exportWarningConfirmed, setExportWarningConfirmed] = useState(false);
 
   const handleExport = async () => {
@@ -50,7 +55,9 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
       return;
     }
     try {
-      exportVaultToXlsx(items, categories);
+      if(full&&dataAdapter instanceof ApiDataAdapter)await dataAdapter.reauthenticate();
+      exportVaultToXlsx(items,categories,full);
+      setFull(false);
       setExportWarningConfirmed(false);
       await onExported();
       onNotify('success', 'تم تصدير ملف Excel (.xlsx) محلياً بنجاح');
@@ -111,12 +118,13 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
         if (!input.categoryId && row.categoryName) {
           input.categoryId = newCatMap.get(normalizeArabic(row.categoryName));
         }
-        encryptedItems.push(await encryptVaultItemInput(masterKey, input));
+        encryptedItems.push(dataAdapter instanceof ApiDataAdapter?await packItem(masterKey,input):await encryptVaultItemInput(masterKey, input));
       }
 
       await onCommitImport({
         items: encryptedItems,
-        categories: newCategoryEntries,
+        fingerprint:preview.fingerprint,
+        categories:dataAdapter instanceof ApiDataAdapter?await Promise.all(newCategoryEntries.map(async c=>({...c,name:await seal(masterKey,'category/'+c.id,c.name)}))):newCategoryEntries,
         replaceExisting: false,
         source: 'excel',
       });
@@ -125,9 +133,9 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
       onNotify('success', `تم استيراد ${encryptedItems.length} عنصر من Excel بنجاح`);
     } catch (err) {
       onNotify(
-        'error',
-        'فشل الاستيراد وتم التراجع لحماية البيانات',
-        err instanceof Error ? err.message : 'تعذر الحفظ على الخادم'
+        err instanceof TransferError && err.state!=='cancelled'?'warning':'error',
+        err instanceof TransferError?err.message:'تعذر إتمام الاستيراد',
+        err instanceof TransferError?undefined:err instanceof Error ? err.message : 'تعذر الحفظ على الخادم'
       );
     } finally {
       setCommitting(false);
@@ -167,7 +175,7 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
               </p>
               <div className="steel-recess-deep rounded-xl border-[#d7aa45]/45 p-3 text-[11px] leading-relaxed text-[#f0c761]">
                 <strong className="mb-0.5 block font-bold text-[#f0c761]">تحذير أمني هام:</strong>
-                ملف Excel (.xlsx) غير مشفر ويحتوي على كلمات المرور والمفاتيح كنص مقروء. للنسخ
+                ملف Excel غير مشفر. تُستبعد كلمات المرور والمفاتيح والملاحظات افتراضياً. للنسخ
                 الاحتياطي الآمن استخدم صيغة (.aman) المشفرة.
               </div>
               <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs font-semibold text-[#f2f5f5]">
@@ -178,6 +186,10 @@ export const ExcelToolsView: React.FC<ExcelToolsViewProps> = ({
                   className="accent-[#58d9ff]"
                 />
                 <span>أفهم أن ملف Excel غير مشفر وسأحفظه في مكان آمن</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#f2f5f5]">
+                <input type="checkbox" className="accent-[#58d9ff]" checked={full} onChange={e=>{setFull(e.target.checked);setExportWarningConfirmed(false)}}/>
+                تصدير كامل مع الأسرار كنص مقروء بعد تأكيد الهوية
               </label>
             </div>
 

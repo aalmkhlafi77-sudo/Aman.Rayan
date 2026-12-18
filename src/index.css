@@ -2999,3 +2999,11 @@ select.steel-input:disabled {
     font-size: 10.5px;
   }
 }
+
+.aman-security-dialog { position: fixed; inset: 0; margin: auto; width: min(92vw, 420px); max-height: 90dvh; overflow:auto; border-radius: 20px; padding: 24px; color: #f2f5f5; background: #192427; border: 1px solid #779399; }
+.aman-security-dialog::backdrop { background: #03090dde; }
+.aman-security-dialog form { display:grid; gap:14px; }
+.aman-security-dialog h2 { font-size:18px; font-weight:800; }
+.aman-security-dialog p { font-size:13px; line-height:1.8; }
+.aman-security-dialog code { overflow-wrap:anywhere; user-select:all; color:#76e5ff; }
+.aman-security-dialog input, .aman-security-dialog button { min-width:0; padding:10px; border-radius:10px; }

@@ -618,7 +618,7 @@ export class PreviewDataAdapter implements AmanDataAdapter {
         isFavorite: true,
         apiKeys: [{ id: crypto.randomUUID(), label: 'Public Key', value: 'pk_live_51AmanSample9012' }],
         tokens: [],
-        secretKeys: [{ id: crypto.randomUUID(), label: 'Secret Signing Key', value: 'sk_live_AmanPrivate998123' }],
+        secretKeys: [{ id: crypto.randomUUID(), label: 'Secret Signing Key', value: 'DEMO_ONLY_NO_CREDENTIAL' }],
         licenseKeys: [],
         certificates: [],
       },

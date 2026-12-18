@@ -1,3 +1,7 @@
+import { decryptBatch } from './services/decryptBatch';
+import {TransferError} from './services/transferClient';
+import {ApiDataAdapter} from './adapters/ApiDataAdapter';
+import {packItem,unpackItem,seal,unpackCategory} from './services/v3';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { dataAdapter } from './adapters';
 import type { BatchImportRequest } from './adapters/AmanDataAdapter';
@@ -35,6 +39,8 @@ import type {
 } from './types/aman';
 import { normalizeCategory } from './utils/normalize';
 
+const online=dataAdapter instanceof ApiDataAdapter;
+const readItem=online?unpackItem:decryptVaultItem;
 function getDefaultSettings(): AppSettings {
   const audio = getMechanicalAudioConfig();
   return {
@@ -81,8 +87,11 @@ function AmanApplication() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const unlockEpoch=useRef(0);
   const clearSensitiveMemory = useCallback(() => {
+    unlockEpoch.current++;
     pendingUnlockDataRef.current = null;
+    document.querySelectorAll<HTMLDialogElement>('dialog.aman-security-dialog').forEach(d=>d.close());
     setMasterKey(null);
     setItems([]);
     setCategories([]);
@@ -116,6 +125,14 @@ function AmanApplication() {
         setBiometricStatus(bioStatus);
         setBiometricCapability(bioCap);
         setLockState(status.initialized ? 'locked' : 'setup');
+        if(online&&status.initialized){
+          try{
+            if(sessionStorage.getItem('aman.upgraded')){
+              sessionStorage.removeItem('aman.upgraded');
+              notify('info','تمت الترقية. افتح الخزنة بالرمز وعبارة الفتح الجديدة.');
+            }
+          }catch{}
+        }
       } catch (err) {
         if (!active) return;
         setLockState('locked');
@@ -131,16 +148,21 @@ function AmanApplication() {
     };
   }, [notify]);
 
-  const decryptAndLoadVault = useCallback(async (key: CryptoKey) => {
-    const snapshot = await dataAdapter.getVault();
-    const decryptedItems: VaultItem[] = [];
-    for (const encItem of snapshot.items) {
-      decryptedItems.push(await decryptVaultItem(key, encItem));
+  const decryptAndLoadVault = useCallback(async (key: CryptoKey, epoch: number) => {
+    const current = () => epoch === unlockEpoch.current;
+    if(dataAdapter instanceof ApiDataAdapter){
+      const states=await dataAdapter.reconcileTransfers();
+      for(const state of states){
+        if(state==='unknown')notify('warning','نتيجة العملية السابقة غير معروفة. الاستيراد موقوف حتى تأكيدها.');
+        else notify('info',state==='committed'?'تم تأكيد حفظ العملية السابقة':'لم تُعتمد العملية السابقة');
+      }
     }
-    const safeCats = snapshot.categories
-      .map((c) => normalizeCategory(c))
-      .filter((c): c is Category => c !== null);
+    const snapshot = await dataAdapter.getVault();
+    const decryptedItems = await decryptBatch(snapshot.items, row => readItem(key, row), current);
+    const safeCats = online ? await decryptBatch(snapshot.categories, c => unpackCategory(key, c), current)
+      :snapshot.categories.map(c=>normalizeCategory(c)).filter((c):c is Category=>c!==null);
 
+    if (!current()) throw Error('الخزنة مقفلة');
     const currentAudio = getMechanicalAudioConfig();
     const resolvedEnabled =
       typeof snapshot.settings?.mechanicalSoundsEnabled === 'boolean'
@@ -164,14 +186,17 @@ function AmanApplication() {
         mechanicalSoundsVolume: syncedAudio.volume,
       },
     };
-  }, []);
+  }, [notify]);
 
   const handleSetupComplete = async (pin: string, bootstrapToken?: string) => {
+    if(online)await dataAdapter.setupOwner(pin,'','',bootstrapToken);
+    else{
     const pinSalt = generateSaltBase64(16);
     const freshMasterKey = await generateMasterVaultKey();
     const wrappedMasterKey = await wrapMasterKeyWithPin(freshMasterKey, pin, pinSalt);
 
     await dataAdapter.setupOwner(pin, pinSalt, wrappedMasterKey, bootstrapToken);
+    }
     await refreshBiometricState();
     setLockState('locked');
     notify('success', 'تم إنشاء رمز أمان وتهيئة الخزنة بنجاح', 'أدخل الرمز الآن لفتح الخزنة');
@@ -180,20 +205,26 @@ function AmanApplication() {
   const handleUnlockAttempt = async (
     pin: string
   ): Promise<{ ok: boolean; error?: string }> => {
+    const epoch = unlockEpoch.current;
+    let authenticated = false;
     try {
       const unlockRes = await dataAdapter.unlock(pin);
-      const unwrappedKey = await unwrapMasterKeyWithPin(
+      authenticated = true;
+      const unwrappedKey = online ? unlockRes.key! : await unwrapMasterKeyWithPin(
         unlockRes.wrappedMasterKey,
         pin,
         unlockRes.pinSalt
       );
-      const loaded = await decryptAndLoadVault(unwrappedKey);
+      const loaded = await decryptAndLoadVault(unwrappedKey, epoch);
+      if (epoch !== unlockEpoch.current) throw Error('الخزنة مقفلة');
       pendingUnlockDataRef.current = {
         key: unwrappedKey,
         ...loaded,
       };
       return { ok: true };
     } catch (err) {
+      clearSensitiveMemory();
+      if (online && authenticated) await dataAdapter.lock().catch(() => undefined);
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'رمز أمان غير صحيح',
@@ -207,8 +238,10 @@ function AmanApplication() {
     error?: string;
   }> => {
     try {
+      const epoch = unlockEpoch.current;
       const { masterKey: recoveredKey } = await dataAdapter.unlockWithBiometric();
-      const loaded = await decryptAndLoadVault(recoveredKey);
+      const loaded = await decryptAndLoadVault(recoveredKey, epoch);
+      if (epoch !== unlockEpoch.current) throw Error('الخزنة مقفلة');
       pendingUnlockDataRef.current = {
         key: recoveredKey,
         ...loaded,
@@ -216,7 +249,8 @@ function AmanApplication() {
       return { ok: true };
     } catch (err) {
       clearSensitiveMemory();
-      await dataAdapter.lock().catch(() => undefined);
+      const status = await dataAdapter.getAuthStatus().catch(() => null);
+      if (status?.unlocked) await dataAdapter.lock().catch(() => undefined);
       const mapped = mapBiometricError(err);
       return {
         ok: false,
@@ -266,6 +300,18 @@ function AmanApplication() {
     notify('info', 'تم تسجيل الخروج بأمان');
   }, [clearSensitiveMemory, notify]);
 
+  // Reading status never renews an idle session. Discard the local key after remote revocation.
+  useEffect(()=>{
+    if(!online||lockState!=='unlocked')return;
+    let active=true;
+    const close=()=>{if(active){clearSensitiveMemory();setLockState('locked')}};
+    const check=()=>{void dataAdapter.getAuthStatus().then(s=>{if(!s.unlocked)close()}).catch(()=>{})};
+    const timer=window.setInterval(check,30000);
+    window.addEventListener('focus',check);
+    window.addEventListener('aman-session-ended',close);
+    return ()=>{active=false;window.clearInterval(timer);window.removeEventListener('focus',check);window.removeEventListener('aman-session-ended',close)};
+  },[lockState,clearSensitiveMemory]);
+
   // Inactivity Auto-Lock Timer (default 5 minutes, configurable)
   useEffect(() => {
     if (lockState !== 'unlocked') return;
@@ -301,8 +347,10 @@ function AmanApplication() {
   }, [handleLock, lockState, settings.autoLockMinutes]);
 
   const handleReloadVault = useCallback(async () => {
+    const epoch = unlockEpoch.current;
     if (!masterKey) return;
-    const loaded = await decryptAndLoadVault(masterKey);
+    const loaded = await decryptAndLoadVault(masterKey, epoch);
+    if (epoch !== unlockEpoch.current) return;
     setItems(loaded.items);
     setCategories(loaded.categories);
     setSettings(loaded.settings);
@@ -310,32 +358,47 @@ function AmanApplication() {
 
   const handleCreateItem = async (input: VaultItemInput) => {
     if (!masterKey) throw new Error('الخزنة مقفلة');
-    const encryptedInput = await encryptVaultItemInput(masterKey, input);
+    const epoch = unlockEpoch.current;
+    const encryptedInput = online?await packItem(masterKey,input):await encryptVaultItemInput(masterKey, input);
+    if (epoch !== unlockEpoch.current) return;
     const createdEncrypted = await dataAdapter.createItem(encryptedInput);
-    const decrypted = await decryptVaultItem(masterKey, createdEncrypted);
+    const decrypted = await readItem(masterKey, createdEncrypted);
+    if (epoch !== unlockEpoch.current) return;
     setItems((prev) => [decrypted, ...prev]);
   };
 
   const handleUpdateItem = async (id: string, input: VaultItemInput) => {
     if (!masterKey) throw new Error('الخزنة مقفلة');
-    const encryptedInput = await encryptVaultItemInput(masterKey, input);
+    const epoch = unlockEpoch.current;
+    const encryptedInput = online?await packItem(masterKey,input,id):await encryptVaultItemInput(masterKey, input);
+    if (epoch !== unlockEpoch.current) return;
     const updatedEncrypted = await dataAdapter.updateItem(id, encryptedInput);
-    const decrypted = await decryptVaultItem(masterKey, updatedEncrypted);
+    const decrypted = await readItem(masterKey, updatedEncrypted);
+    if (epoch !== unlockEpoch.current) return;
     setItems((prev) => prev.map((it) => (it.id === id ? decrypted : it)));
   };
 
   const handleDeleteItem = async (id: string) => {
+    const epoch = unlockEpoch.current;
     await dataAdapter.deleteItem(id);
+    if (epoch !== unlockEpoch.current) return;
     setItems((prev) => prev.filter((it) => it.id !== id));
   };
 
   const handleCreateCategory = async (name: string) => {
-    const saved = await dataAdapter.saveCategory({ name });
+    if(!masterKey)throw Error('مقفل');
+    const id=crypto.randomUUID();
+    const epoch = unlockEpoch.current;
+    const raw=await dataAdapter.saveCategory(online?{id,name:await seal(masterKey,'category/'+id,name)}:{name});
+    const saved=online?await unpackCategory(masterKey,raw):raw;
+    if (epoch !== unlockEpoch.current) return;
     setCategories((prev) => [...prev, saved]);
   };
 
   const handleDeleteCategory = async (id: string) => {
+    const epoch = unlockEpoch.current;
     await dataAdapter.deleteCategory(id);
+    if (epoch !== unlockEpoch.current) return;
     setCategories((prev) => prev.filter((c) => c.id !== id));
     setItems((prev) =>
       prev.map((it) => (it.categoryId === id ? { ...it, categoryId: undefined } : it))
@@ -344,23 +407,30 @@ function AmanApplication() {
 
   const handleBatchImport = async (payload: BatchImportRequest) => {
     if (!masterKey) throw new Error('الخزنة مقفلة');
-    const result = await dataAdapter.batchImport(payload);
-    const decryptedItems: VaultItem[] = [];
-    for (const encItem of result.items) {
-      decryptedItems.push(await decryptVaultItem(masterKey, encItem));
+    const epoch=unlockEpoch.current;
+    let saved=false;
+    try{
+      const result = await dataAdapter.batchImport(payload);
+      saved=online;
+      const current = () => epoch === unlockEpoch.current;
+      const decryptedItems = await decryptBatch(result.items, row => readItem(masterKey, row), current);
+      const loaded = online ? await decryptBatch(result.categories, c => unpackCategory(masterKey, c), current) : result.categories;
+      if(epoch!==unlockEpoch.current)throw new TransferError('committed');
+      setCategories(loaded);
+      setItems(decryptedItems);
+    }catch(err){
+      const failure=saved?new TransferError('committed'):err;
+      if(epoch===unlockEpoch.current&&failure instanceof TransferError && failure.state!=='cancelled')void handleLock();
+      throw failure;
     }
-    setCategories(
-      result.categories
-        .map((c) => normalizeCategory(c))
-        .filter((c): c is Category => c !== null)
-    );
-    setItems(decryptedItems);
   };
 
   const handleRefreshAudit = useCallback(async () => {
     setAuditLoading(true);
     try {
+      const epoch = unlockEpoch.current;
       const logs = await dataAdapter.getAuditEvents();
+      if (epoch !== unlockEpoch.current) return;
       setAuditEvents(logs);
     } catch (err) {
       notify(
@@ -399,6 +469,11 @@ function AmanApplication() {
 
   const handleChangePin = async (currentPin: string, newPin: string) => {
     if (!masterKey) throw new Error('الخزنة مقفلة');
+    if(online){
+      await dataAdapter.changePin(currentPin,newPin,'','');
+      clearSensitiveMemory();setLockState('locked');
+      return;
+    }
     const newSalt = generateSaltBase64(16);
     const newWrapped = await wrapMasterKeyWithPin(masterKey, newPin, newSalt);
     await dataAdapter.changePin(currentPin, newPin, newSalt, newWrapped);
@@ -413,11 +488,13 @@ function AmanApplication() {
   const handleReplaceBiometric = async (pin: string) => {
     if (!masterKey) throw new Error('الخزنة مقفلة');
     const updatedStatus = await dataAdapter.replaceBiometric(pin, masterKey);
+    clearSensitiveMemory();setLockState('locked');
     setBiometricStatus(updatedStatus);
   };
 
-  const handleRemoveBiometric = async (pin: string) => {
-    await dataAdapter.removeBiometric(pin);
+  const handleRemoveBiometric = async (pin: string,deviceId?:string) => {
+    await dataAdapter.removeBiometric(pin,deviceId);
+    clearSensitiveMemory();setLockState('locked');
     await refreshBiometricState();
   };
 

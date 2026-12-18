@@ -18,7 +18,7 @@ import { normalizeSecretEntries, safeArray, safeString } from '../utils/normaliz
 const PBKDF2_ITERATIONS = 120_000;
 const ENC_PREFIX = 'ENC:';
 
-function toBase64(bytes: Uint8Array): string {
+export function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i++) {
     binary += String.fromCharCode(bytes[i]);
@@ -26,7 +26,7 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function fromBase64(b64: string): Uint8Array {
+export function fromBase64(b64: string): Uint8Array {
   const binary = atob(b64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -391,9 +391,9 @@ export function validateBackupEnvelopeFormat(raw: unknown): raw is BackupEnvelop
   const obj = raw as Record<string, unknown>;
   return (
     obj.format === BACKUP_FORMAT &&
-    typeof obj.version === 'string' &&
+    obj.app===BACKUP_APP_ID && (obj.version===BACKUP_FORMAT_VERSION||obj.version==='3.0.0') &&
     typeof obj.salt === 'string' &&
-    obj.salt.length > 0 &&
+    obj.salt.length===24 &&
     typeof obj.payload === 'string' &&
     obj.payload.startsWith(ENC_PREFIX)
   );
@@ -403,6 +403,7 @@ export async function decryptBackupEnvelope(
   envelope: BackupEnvelope,
   backupPassword: string
 ): Promise<DecryptedBackupData> {
+  if(!validateBackupEnvelopeFormat(envelope)||envelope.version!==BACKUP_FORMAT_VERSION)throw Error('إصدار غير صالح');
   const key = await deriveKeyFromPin(backupPassword, envelope.salt, 100_000);
   const json = await decryptSecretText(key, envelope.payload);
   if (!json) {

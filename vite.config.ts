@@ -2,9 +2,10 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const appMode = loadEnv(mode, process.cwd(), 'VITE_APP_MODE').VITE_APP_MODE;
   return {
     plugins: [
       react(),
@@ -15,6 +16,10 @@ export default defineConfig(() => {
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
+        generateBundle() {
+          if (appMode !== 'production' && appMode !== 'preview') this.error('Invalid VITE_APP_MODE');
+          this.emitFile({type:'asset', fileName:'app-mode.txt', source:appMode});
+        },
         closeBundle(error?: Error): void {
           if (error) {
             return;

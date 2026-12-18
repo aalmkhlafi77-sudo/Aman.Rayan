@@ -1,3 +1,5 @@
+import {dataAdapter} from '../../adapters';
+import {ApiDataAdapter} from '../../adapters/ApiDataAdapter';
 import React, { useRef, useState } from 'react';
 import {
   Clock,
@@ -35,7 +37,7 @@ interface SecuritySettingsViewProps {
   onChangePin: (currentPin: string, newPin: string) => Promise<void>;
   onEnrollBiometric: (pin: string) => Promise<void>;
   onReplaceBiometric: (pin: string) => Promise<void>;
-  onRemoveBiometric: (pin: string) => Promise<void>;
+  onRemoveBiometric: (pin: string,deviceId?:string) => Promise<void>;
   onCreateCategory: (name: string) => Promise<void>;
   onDeleteCategory: (id: string) => Promise<void>;
   onWipeVault: (pin: string) => Promise<void>;
@@ -77,6 +79,14 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
   const [confirmNewPin, setConfirmNewPin] = useState('');
   const [changingPin, setChangingPin] = useState(false);
 
+  const [devices,setDevices]=useState<Awaited<ReturnType<ApiDataAdapter['devices']>>>([]);
+  const [deviceId,setDeviceId]=useState<string>();
+  React.useEffect(()=>{
+    let mounted=true;
+    if(dataAdapter instanceof ApiDataAdapter&&biometricStatus?.enrolled)
+      void dataAdapter.devices().then(rows=>{if(mounted)setDevices(rows)}).catch(()=>{if(mounted)setDevices([])});
+    return ()=>{mounted=false};
+  },[biometricStatus]);
   const [biometricAction, setBiometricAction] = useState<'enroll' | 'replace' | 'remove' | null>(null);
   const [biometricPin, setBiometricPin] = useState('');
   const [biometricBusy, setBiometricBusy] = useState(false);
@@ -112,8 +122,8 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
         await onReplaceBiometric(biometricPin);
         onNotify('success', 'تمت إعادة تسجيل الدخول البيومتري بنجاح');
       } else {
-        await onRemoveBiometric(biometricPin);
-        onNotify('warning', 'تم إلغاء الدخول البيومتري', 'يظل رمز PIN مفعلاً لفتح الخزنة واستعادتها.');
+        await onRemoveBiometric(biometricPin,deviceId);
+        onNotify('warning', 'تم إلغاء الدخول البيومتري', 'استخدم العجلات وعبارة الفتح أو مصادقاً آخر.');
       }
       setBiometricAction(null);
       setBiometricPin('');
@@ -277,6 +287,17 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
             استخدم بصمة الجهاز أو Windows Hello لفتح خزنة أمان ريان دون إدخال رمز PIN في كل مرة.
           </p>
 
+          {isEnrolled&&<div className="space-y-2 text-xs text-[#dce2e3]">
+            {devices.map((d,i)=><div className="flex flex-wrap items-center justify-between gap-2" key={d.id}>
+              <span>اعتماد {i+1} · {new Date(d.created).toLocaleString('ar')} {d.synced?'· منسوخ احتياطياً':''}</span>
+              <button className="steel-btn-secondary p-2" type="button" onClick={()=>{
+                setBiometricPin('');setBiometricFormError('');setDeviceId(d.id);setBiometricAction('remove');
+              }}>سحب الاعتماد {i+1}</button>
+            </div>)}
+            {canEnrollHere&&<button type="button" className="steel-btn-secondary p-2" onClick={()=>{
+              setBiometricFormError('');setBiometricPin('');setBiometricAction('enroll');
+            }}>ربط مصادق آخر</button>}
+          </div>}
           {isPreviewUnavailable ? (
             <div className="steel-recess rounded-xl px-4 py-3 text-xs font-medium text-[#c2cccf]">
               المصادقة البيومترية غير متاحة في بيئة المعاينة الحالية
@@ -295,7 +316,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
                     <span>الدخول البيومتري مفعل</span>
                   </div>
                   <p className="text-xs text-[#dce2e3]">
-                    تم ربط Windows Hello / وسيلة التحقق البيومترية بهذا الجهاز.
+                    قد تتزامن بعض الاعتمادات بين عدة أجهزة. يتطلب السحب أو الاستبدال تسجيل الدخول مجدداً.
                   </p>
                   <div className="mt-2 grid grid-cols-1 gap-2 border-t border-white/10 pt-2.5 text-xs sm:grid-cols-3">
                     <div>
@@ -304,7 +325,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
                     </div>
                     <div>
                       <span className="text-[#94a4a9]">الجهاز: </span>
-                      <span className="font-bold text-[#f2f5f5]">هذا الجهاز</span>
+                      <span className="font-bold text-[#f2f5f5]">{biometricStatus?.credentialCount} اعتماد</span>
                     </div>
                     <div>
                       <span className="text-[#94a4a9]">الطريقة: </span>
@@ -337,7 +358,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
                     onClick={() => {
                       setBiometricFormError('');
                       setBiometricPin('');
-                      setBiometricAction('remove');
+                      setDeviceId(undefined);setBiometricAction('remove');
                     }}
                     className="steel-btn-danger inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold"
                   >
@@ -376,7 +397,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
                     onClick={() => {
                       setBiometricFormError('');
                       setBiometricPin('');
-                      setBiometricAction('remove');
+                      setDeviceId(undefined);setBiometricAction('remove');
                     }}
                     className="steel-btn-danger rounded-xl px-4 py-2 text-xs font-bold"
                   >
@@ -815,7 +836,7 @@ export const SecuritySettingsView: React.FC<SecuritySettingsViewProps> = ({
             >
               <p className="text-xs leading-relaxed text-[#c2cccf]">
                 {biometricAction === 'remove'
-                  ? 'أدخل رمز PIN الحالي لإزالة وسيلة الدخول البيومتري. سيبقى رمز PIN نشطاً لفتح الخزنة.'
+                  ? (deviceId?'سحب الاعتماد المحدد وإنهاء جميع الجلسات':'إلغاء جميع الاعتمادات وإنهاء الجلسات. ستحتاج إلى عبارة الفتح.')
                   : 'أدخل رمز PIN الحالي لتأكيد هويتك قبل ربط مفتاح التشفير مع وسيلة التحقق البيومترية.'}
               </p>
 

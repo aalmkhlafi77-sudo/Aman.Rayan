@@ -1,22 +1,19 @@
+import { installTransfers } from './transfers';
+import {validItem,validCategory} from '../../src/services/transfer';
+import {checkPin} from '../security/verifier';
+
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
 import { pool, toSqlDateTime, withTransaction } from '../db/pool';
 import {
-  createRateLimiter,
+  createRateLimiter,pinGate,resetPinGate,
   requireCsrf,
   requireSession,
   SESSION_COOKIE_NAME,
   type AuthenticatedRequest,
 } from '../middleware/security';
-import {
-  MAX_BATCH_CATEGORIES,
-  MAX_BATCH_ITEMS,
-  MAX_CATEGORY_NAME_LENGTH,
-  validateAuditInput,
-  validateEncryptedItemPayload,
-  verifyPinConstantTime,
-} from '../security/crypto';
+import {validateAuditInput} from '../security/crypto';
 
 interface VaultRow extends RowDataPacket {
   id: string;
@@ -82,8 +79,11 @@ function mapVaultRow(row: VaultRow) {
   };
 }
 
+function validateEncryptedItemPayload(body:Record<string,unknown>){
+  return {valid:validItem(body),error:'بيانات مشفرة غير صالحة'};
+}
 function isValidEntityId(id: unknown): id is string {
-  return typeof id === 'string' && id.trim().length > 0 && id.length <= 64;
+  return typeof id === 'string' && id===id.trim() && id.length>0 && id.length <= 36;
 }
 
 export const apiRouter = Router();
@@ -91,6 +91,14 @@ const destructiveLimiter = createRateLimiter(10, 5 * 60 * 1000);
 
 apiRouter.use(requireSession);
 apiRouter.use(requireCsrf);
+apiRouter.use(['/settings','/restore','/wipe'],pinGate,async(req,res,next)=>{
+  try{
+    const [rows]=await pool.query<OwnerRow[]>('SELECT pin_salt,pin_verifier FROM owner_security WHERE id=1');
+    if(!await checkPin(req.body.pin,rows[0].pin_salt,rows[0].pin_verifier))throw Error();
+    await resetPinGate(req);
+    next();
+  }catch{res.status(403).json({error:'تأكيد الهوية مطلوب'})}
+});
 
 apiRouter.get('/vault', async (_req, res) => {
   try {
@@ -133,7 +141,7 @@ apiRouter.post('/vault', async (req, res) => {
     return;
   }
 
-  const id = crypto.randomUUID();
+  const id = String(body.id);
   const now = toSqlDateTime();
   const urlsJson = JSON.stringify(Array.isArray(body.urls) ? body.urls : []);
   const requestedCategoryId =
@@ -147,7 +155,8 @@ apiRouter.post('/vault', async (req, res) => {
           'SELECT id FROM categories WHERE id = ? LIMIT 1',
           [requestedCategoryId]
         );
-        if (cats[0]) resolvedCategoryId = cats[0].id;
+        if (!cats[0]) throw Error('Unknown category');
+        resolvedCategoryId = cats[0].id;
       }
 
       await conn.execute(
@@ -177,7 +186,7 @@ apiRouter.post('/vault', async (req, res) => {
       await conn.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
          VALUES (?, 'create', ?, ?)`,
-        [crypto.randomUUID(), `إضافة عنصر: ${String(body.title).trim().slice(0, 120)}`, now]
+        [crypto.randomUUID(), 'إضافة عنصر مشفر', now]
       );
     });
 
@@ -210,6 +219,7 @@ apiRouter.put('/vault/:id', async (req, res) => {
     typeof body.categoryId === 'string' && body.categoryId.trim() ? body.categoryId.trim() : null;
 
   try {
+    if(body.id!==id)throw Error();
     const updatedRow = await withTransaction(async (conn) => {
       const [existing] = await conn.execute<VaultRow[]>(
         'SELECT id FROM vault_items WHERE id = ? LIMIT 1',
@@ -225,7 +235,8 @@ apiRouter.put('/vault/:id', async (req, res) => {
           'SELECT id FROM categories WHERE id = ? LIMIT 1',
           [requestedCategoryId]
         );
-        if (cats[0]) resolvedCategoryId = cats[0].id;
+        if (!cats[0]) throw Error('Unknown category');
+        resolvedCategoryId = cats[0].id;
       }
 
       await conn.execute(
@@ -255,7 +266,7 @@ apiRouter.put('/vault/:id', async (req, res) => {
       await conn.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
          VALUES (?, 'update', ?, ?)`,
-        [crypto.randomUUID(), `تحديث عنصر: ${String(body.title).trim().slice(0, 120)}`, now]
+        [crypto.randomUUID(), 'تحديث عنصر مشفر', now]
       );
 
       const [rows] = await conn.execute<VaultRow[]>(
@@ -292,7 +303,7 @@ apiRouter.delete('/vault/:id', async (req, res) => {
       await conn.execute(
         `INSERT INTO audit_events (id, action, summary, created_at)
          VALUES (?, 'delete', ?, ?)`,
-        [crypto.randomUUID(), `حذف عنصر: ${(rows[0]?.title || id).slice(0, 120)}`, now]
+        [crypto.randomUUID(), 'حذف عنصر مشفر', now]
       );
     });
     res.json({ ok: true });
@@ -301,156 +312,7 @@ apiRouter.delete('/vault/:id', async (req, res) => {
   }
 });
 
-async function handleBatchImport(
-  req: AuthenticatedRequest,
-  res: import('express').Response,
-  expectedSource: 'excel' | 'aman_restore'
-) {
-  const { items, categories, replaceExisting } = req.body as {
-    items?: Array<Record<string, unknown>>;
-    categories?: Array<{ id?: string; name?: string }>;
-    replaceExisting?: boolean;
-  };
-
-  if (!Array.isArray(items) || !Array.isArray(categories)) {
-    res.status(400).json({ error: 'بيانات الاستيراد غير صالحة' });
-    return;
-  }
-
-  if (items.length > MAX_BATCH_ITEMS || categories.length > MAX_BATCH_CATEGORIES) {
-    res.status(400).json({ error: 'عدد العناصر أو التصنيفات يتجاوز الحد المسموح للاستيراد' });
-    return;
-  }
-
-  for (const cat of categories) {
-    if (
-      !cat ||
-      typeof cat !== 'object' ||
-      (cat.name !== undefined &&
-        (typeof cat.name !== 'string' || cat.name.trim().length > MAX_CATEGORY_NAME_LENGTH))
-    ) {
-      res.status(400).json({ error: 'بيانات التصنيفات غير صالحة' });
-      return;
-    }
-  }
-
-  for (const item of items) {
-    const check = validateEncryptedItemPayload(item);
-    if (!check.valid) {
-      res.status(400).json({ error: check.error });
-      return;
-    }
-  }
-
-  const now = toSqlDateTime();
-
-  try {
-    const result = await withTransaction(async (conn) => {
-      if (replaceExisting) {
-        await conn.execute('DELETE FROM vault_items');
-        await conn.execute('DELETE FROM categories');
-      }
-
-      const validCategoryIds = new Set<string>();
-      if (!replaceExisting) {
-        const [existingCats] = await conn.execute<CategoryRow[]>('SELECT id FROM categories');
-        for (const row of existingCats) {
-          validCategoryIds.add(row.id);
-        }
-      }
-
-      for (const cat of categories) {
-        const catId =
-          isValidEntityId(cat.id) ? cat.id.trim() : crypto.randomUUID();
-        const catName = typeof cat.name === 'string' ? cat.name.trim() : 'عام';
-        if (!catName) continue;
-        await conn.execute(
-          `INSERT INTO categories (id, name, created_at)
-           VALUES (?, ?, ?)
-           ON DUPLICATE KEY UPDATE name = VALUES(name)`,
-          [catId, catName.slice(0, MAX_CATEGORY_NAME_LENGTH), now]
-        );
-        validCategoryIds.add(catId);
-      }
-
-      for (const body of items) {
-        const id = crypto.randomUUID();
-        const urlsJson = JSON.stringify(Array.isArray(body.urls) ? body.urls : []);
-        const rawCategoryId =
-          typeof body.categoryId === 'string' && body.categoryId.trim()
-            ? body.categoryId.trim()
-            : null;
-        const resolvedCategoryId =
-          rawCategoryId && validCategoryIds.has(rawCategoryId) ? rawCategoryId : null;
-
-        await conn.execute(
-          `INSERT INTO vault_items
-            (id, title, username, email, encrypted_password, encrypted_notes, urls_json, category_id, is_favorite, encrypted_payload, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            id,
-            String(body.title).trim(),
-            typeof body.username === 'string' ? body.username.trim() || null : null,
-            typeof body.email === 'string' ? body.email.trim() || null : null,
-            typeof body.encryptedPassword === 'string' && body.encryptedPassword
-              ? body.encryptedPassword
-              : null,
-            typeof body.encryptedNotes === 'string' && body.encryptedNotes
-              ? body.encryptedNotes
-              : null,
-            urlsJson,
-            resolvedCategoryId,
-            Boolean(body.isFavorite),
-            String(body.encryptedSecretsPayload || ''),
-            now,
-            now,
-          ]
-        );
-      }
-
-      const auditAction = expectedSource === 'aman_restore' ? 'restore' : 'excel_import';
-      const auditSummary =
-        expectedSource === 'aman_restore'
-          ? `استعادة نسخة مشفرة (${items.length} عنصر)`
-          : `استيراد من Excel (${items.length} عنصر)`;
-
-      await conn.execute(
-        `INSERT INTO audit_events (id, action, summary, created_at)
-         VALUES (?, ?, ?, ?)`,
-        [crypto.randomUUID(), auditAction, auditSummary, now]
-      );
-
-      const [allCats] = await conn.execute<CategoryRow[]>(
-        'SELECT id, name, created_at FROM categories ORDER BY created_at ASC'
-      );
-      const [allItems] = await conn.execute<VaultRow[]>(
-        'SELECT * FROM vault_items ORDER BY updated_at DESC'
-      );
-
-      return {
-        importedCount: items.length,
-        categories: allCats.map((c) => ({
-          id: c.id,
-          name: c.name,
-          createdAt: new Date(c.created_at).toISOString(),
-        })),
-        items: allItems.map(mapVaultRow),
-      };
-    });
-
-    res.json(result);
-  } catch {
-    res.status(503).json({ error: 'تعذر الحفظ على الخادم — تم التراجع عن العملية' });
-  }
-}
-
-apiRouter.post('/vault/import', (req: AuthenticatedRequest, res) =>
-  handleBatchImport(req, res, 'excel')
-);
-
-apiRouter.post('/restore', destructiveLimiter, (req: AuthenticatedRequest, res) =>
-  handleBatchImport(req, res, 'aman_restore')
-);
+installTransfers(apiRouter,destructiveLimiter);
 
 apiRouter.get('/categories', async (_req, res) => {
   try {
@@ -472,9 +334,7 @@ apiRouter.get('/categories', async (_req, res) => {
 apiRouter.post('/categories', async (req, res) => {
   const { id, name } = req.body as { id?: string; name?: string };
   if (
-    typeof name !== 'string' ||
-    !name.trim() ||
-    name.trim().length > MAX_CATEGORY_NAME_LENGTH
+    !validCategory(name)||!isValidEntityId(id)
   ) {
     res.status(400).json({ error: 'اسم التصنيف مطلوب ويجب أن يكون ضمن الطول المسموح' });
     return;
@@ -483,16 +343,15 @@ apiRouter.post('/categories', async (req, res) => {
   const cleanName = name.trim();
   const now = toSqlDateTime();
   try {
-    await pool.execute(
+    await withTransaction(c=>c.execute(
       `INSERT INTO categories (id, name, created_at)
-       VALUES (?, ?, ?)
-       ON DUPLICATE KEY UPDATE name = VALUES(name)`,
+       VALUES (?, ?, ?)`,
       [catId, cleanName, now]
-    );
+    ));
     res.status(201).json({
       id: catId,
       name: cleanName,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(now.replace(' ', 'T') + 'Z').toISOString(),
     });
   } catch {
     res.status(503).json({ error: 'تعذر الحفظ على الخادم' });
@@ -537,15 +396,16 @@ apiRouter.get('/audit', async (_req, res) => {
 apiRouter.post('/audit', async (req, res) => {
   const { action, summary } = req.body as { action?: unknown; summary?: unknown };
   const checked = validateAuditInput(action, summary);
-  if (!checked.valid || !checked.action || !checked.summary) {
+  if (!['backup','excel_export'].includes(String(action))||!checked.valid || !checked.action || !checked.summary) {
     res.status(400).json({ error: 'بيانات سجل التدقيق غير صالحة' });
     return;
   }
   try {
-    await pool.execute(
+    await withTransaction(c=>c.execute(
       'INSERT INTO audit_events (id, action, summary, created_at) VALUES (?, ?, ?, ?)',
-      [crypto.randomUUID(), checked.action, checked.summary, toSqlDateTime()]
-    );
+      [crypto.randomUUID(), checked.action!, checked.action === 'backup'
+        ? 'تصدير نسخة احتياطية مشفرة (.aman)' : 'تصدير بيانات الخزنة إلى Excel (.xlsx)', toSqlDateTime()]
+    ));
     res.status(201).json({ ok: true });
   } catch {
     res.status(503).json({ error: 'تعذر الحفظ على الخادم' });
@@ -561,7 +421,7 @@ apiRouter.put('/settings', async (req, res) => {
   const clipSec = Math.max(5, Math.min(300, Number(clipboardClearSeconds) || 20));
 
   try {
-    await pool.execute(
+    await withTransaction(c=>c.execute(
       `INSERT INTO app_settings (id, auto_lock_minutes, clipboard_clear_seconds, updated_at)
        VALUES (1, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
@@ -569,7 +429,7 @@ apiRouter.put('/settings', async (req, res) => {
          clipboard_clear_seconds = VALUES(clipboard_clear_seconds),
          updated_at = VALUES(updated_at)`,
       [lockMin, clipSec, toSqlDateTime()]
-    );
+    ));
     res.json({ autoLockMinutes: lockMin, clipboardClearSeconds: clipSec });
   } catch {
     res.status(503).json({ error: 'تعذر الحفظ على الخادم' });
@@ -588,7 +448,7 @@ apiRouter.post('/wipe', destructiveLimiter, async (req, res) => {
       'SELECT pin_salt, pin_verifier FROM owner_security WHERE id = 1 LIMIT 1'
     );
     const owner = owners[0];
-    if (!owner || !verifyPinConstantTime(pin, owner.pin_salt, owner.pin_verifier)) {
+    if (!owner || !await checkPin(pin, owner.pin_salt, owner.pin_verifier)) {
       res.status(401).json({ error: 'رمز أمان غير صحيح' });
       return;
     }
@@ -598,6 +458,8 @@ apiRouter.post('/wipe', destructiveLimiter, async (req, res) => {
       await conn.execute('DELETE FROM categories');
       await conn.execute('DELETE FROM audit_events');
       await conn.execute('DELETE FROM app_settings');
+      await conn.query('DELETE FROM aman_imports');
+      await conn.query('DELETE FROM aman_transfers');
       await conn.execute('DELETE FROM biometric_credentials');
       await conn.execute('DELETE FROM webauthn_challenges');
       await conn.execute('DELETE FROM sessions');
