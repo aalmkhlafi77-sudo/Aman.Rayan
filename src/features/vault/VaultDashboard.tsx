@@ -570,6 +570,14 @@ export const VaultDashboard: React.FC<VaultDashboardProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => void onLogout()}
+              className="steel-btn-secondary inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold whitespace-nowrap"
+            >
+              <LogOut aria-hidden="true" className="h-4 w-4" />
+              تسجيل الخروج
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setEditingItem(null);
                 setEditorOpen(true);
